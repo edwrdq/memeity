@@ -1609,11 +1609,21 @@
     act(async () => {
       const g = gifs[i];
       if (!g) return;
+      let shown: string | undefined;
       await whileDownloading(g, "Saving GIF…", async () => {
         const r = await invoke<ImportResult>("gif_save", { url: g.url, title: g.title });
-        const name = (r.added[0] ?? r.duplicates[0] ?? g.title).split("/").pop();
+        shown = r.added[0] ?? r.duplicates[0];
+        const name = (shown ?? g.title).split("/").pop();
         showToast({ message: r.added.length ? `Added ${name} to your library` : `${name} is already in your library` });
       });
+      // Like adding a meme by dropping or pasting it: leave Tenor, clear the search and
+      // select the new meme in the library.
+      if (shown) {
+        clearTimeout(gifTimer);
+        gifSeq++; // drop any Tenor request still in flight, as leaving Tenor by typing does
+        gifLoading = false;
+        await showMeme(shown);
+      }
     });
 
   // ---------- actions menu ----------
