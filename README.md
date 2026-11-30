@@ -53,8 +53,8 @@ Wayland doesn't let apps set global shortcuts or type into other apps, so on Way
 It works as usual on X11.
 
 ## Acknowledgements
-Thanks to Ivie for helping me test it when it was still just in v0!
-Thanks to Karim for helping us port to Linux!
+Thanks to Karim for helping us port to Linux!<br>
+Thank you to [Frogvictory](https://frogvictory.pt/) for supporting us with macOS signing and notarization!
 
 ## AI Declaration
 I used AI heavily (Claude Opus 5.5) in the development of memeity- I just wanted something that worked, and so using AI was the quickest way to make this happen.
