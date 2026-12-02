@@ -27,8 +27,9 @@ memeity aims to fix this issue by hosting all of your memes on Google Drive - sy
 
 ## Features
 - **Filename and OCR search**:  find your memes however you remember them - or however you don't.
-- **Smart search** (optional): find memes by what they *show*, not just their name or the words in them - try "sleeping cat" or "formula 1". It runs on-device with OpenAI's CLIP model (a one-time ~155 MB download) and syncs between your devices, so each meme is only looked at once. The first-run setup asks whether you want it.
-- **Tags**: color-coded tags that sync everywhere. Select a bunch of memes and tag them at once, then search with `#tag`. With smart search on, memeity can also *suggest* tags when you tag a meme, based on the memes you've already tagged - or tag new memes for you, but only with tags that have proven they guess right on your own memes. Take them all back any time in Settings.
+- **Smart search**: find memes by what they *show*, not just their name or the words in them - try "sleeping cat" or "formula 1". It's optional, runs entirely on your device with OpenAI's CLIP model (a one-time ~155 MB download), and syncs between your devices so each meme is only looked at once.
+- **Tags**: color-coded tags that sync everywhere. Select a bunch of memes and tag them at once, then search with `#tag`.
+- **Tag suggestions**: with smart search on, memeity suggests tags based on the memes you've already tagged. It can even tag new memes for you - but only with tags that have proven they guess right on your own memes, and you can take them all back any time.
 - **Easy setup with Google Drive**: just log into memeity with Google Drive for a near-instant setup. For your privacy, memeity only sees the files it creates itself and uses only a single folder.
 - **Quickly add memes**: drag and drop, or paste your memes into the pane to instantly process new images!
 - **GIF search**: not in your library yet? Type `!gif` before your search (or press `Ctrl+G`, or `Enter` when nothing matches) to search Tenor, then paste, copy or save the GIF straight from the pane.
