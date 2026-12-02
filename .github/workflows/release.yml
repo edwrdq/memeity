@@ -50,7 +50,7 @@ jobs:
                 "- **Windows:** `memeity_*_x64-setup.exe`",
                 "- **Windows on ARM** (e.g. Snapdragon laptops): `memeity_*_arm64-setup.exe`",
                 "- **Mac (Apple Silicon):** `memeity_*_aarch64.dmg`",
-                "- **Mac (Intel):** `memeity_*_x64.dmg` (no text recognition: search by name, plus text read on your other devices)",
+                "- **Mac (Intel):** `memeity_*_x64.dmg` (no text recognition or smart search: search by name, plus text read on your other devices)",
                 "- **Linux:** `memeity_*_amd64.AppImage` (Ubuntu 24.04, Fedora 39, Debian 13 or newer): make it executable, then run it. It updates itself. Or install `memeity_*_amd64.deb` (Debian, Ubuntu) / `memeity-*.x86_64.rpm` (Fedora, openSUSE), updated by installing the next release's package.",
                 "- **Linux on ARM:** `memeity_*_aarch64.AppImage`, `memeity_*_arm64.deb` or `memeity-*.aarch64.rpm`",
                 "",

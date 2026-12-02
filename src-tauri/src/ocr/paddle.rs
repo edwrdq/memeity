@@ -10,33 +10,31 @@
 use oar_ocr::core::config::OrtSessionConfig;
 use oar_ocr::domain::tasks::TextDetectionConfig;
 use oar_ocr::oarocr::{OAROCRBuilder, OAROCR};
-use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use crate::models::{self, ModelFile};
+use std::path::Path;
 
 /// Recognized lines below this confidence are dropped as likely noise.
 const MIN_CONFIDENCE: f32 = 0.5;
 /// Keep OCR from hogging the CPU: it runs in the background while you work.
 const OCR_THREADS: usize = 2;
 
-const RELEASE: &str = "https://github.com/GreatV/oar-ocr/releases/download/v0.7.0";
-
-struct ModelFile {
-    name: &'static str,
-    sha256: &'static str,
-}
-
 const DET: ModelFile = ModelFile {
     name: "pp-ocrv6_small_det.onnx",
+    url: "https://github.com/GreatV/oar-ocr/releases/download/v0.7.0/pp-ocrv6_small_det.onnx",
     sha256: "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
+    size: 0,
 };
 const REC: ModelFile = ModelFile {
     name: "pp-ocrv6_small_rec.onnx",
+    url: "https://github.com/GreatV/oar-ocr/releases/download/v0.7.0/pp-ocrv6_small_rec.onnx",
     sha256: "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
+    size: 0,
 };
 const DICT: ModelFile = ModelFile {
     name: "ppocrv6_dict.txt",
+    url: "https://github.com/GreatV/oar-ocr/releases/download/v0.7.0/ppocrv6_dict.txt",
     sha256: "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
+    size: 0,
 };
 const FILES: [&ModelFile; 3] = [&DET, &REC, &DICT];
 
@@ -47,15 +45,13 @@ pub struct Engine {
 impl Engine {
     /// True if every model file is already downloaded (so `new` won't hit the network).
     pub fn is_downloaded(dir: &Path) -> bool {
-        FILES.iter().all(|f| dir.join(f.name).is_file())
+        models::all_present(dir, &FILES)
     }
 
     /// Loads the models from `dir`, downloading any that are missing first.
     pub fn new(dir: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
-        for file in FILES {
-            ensure_file(dir, file)?;
-        }
+        models::ensure_all(dir, &FILES, &mut |_, _| {})
+            .map_err(|e| format!("Couldn't download the text recognition model: {e}"))?;
 
         // PaddleOCR's official PP-OCRv6 detection settings (as in oar-ocr's preset).
         let detection = TextDetectionConfig {
@@ -102,58 +98,6 @@ fn flatten(img: image::RgbaImage) -> image::RgbImage {
         }
     }
     out
-}
-
-// ---------- model download ----------
-
-fn sha256_of(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
-}
-
-/// Makes sure `file` exists in `dir` with the expected checksum, downloading it if not.
-fn ensure_file(dir: &Path, file: &ModelFile) -> Result<(), String> {
-    let dest = dir.join(file.name);
-    if dest.is_file() {
-        // Trust files we verified when downloading; re-hashing 30 MB every launch is wasteful.
-        return Ok(());
-    }
-    let part: PathBuf = dir.join(format!("{}.part", file.name));
-    let url = format!("{RELEASE}/{}", file.name);
-
-    let mut last_err = String::new();
-    for attempt in 1..=3 {
-        match download(&url, &part) {
-            Ok(()) => match sha256_of(&part) {
-                Ok(hash) if hash == file.sha256 => {
-                    return std::fs::rename(&part, &dest).map_err(|e| e.to_string());
-                }
-                Ok(hash) => last_err = format!("{} failed its integrity check (got {hash})", file.name),
-                Err(e) => last_err = e.to_string(),
-            },
-            Err(e) => last_err = e,
-        }
-        let _ = std::fs::remove_file(&part);
-        log::warn!("model download attempt {attempt} for {} failed: {last_err}", file.name);
-        std::thread::sleep(Duration::from_secs(2 * attempt));
-    }
-    Err(format!("Couldn't download the text recognition model: {last_err}"))
-}
-
-fn download(url: &str, to: &Path) -> Result<(), String> {
-    tauri::async_runtime::block_on(async {
-        let resp = reqwest::Client::new()
-            .get(url)
-            .timeout(Duration::from_secs(300))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        std::fs::write(to, &bytes).map_err(|e| e.to_string())
-    })
 }
 
 #[cfg(test)]

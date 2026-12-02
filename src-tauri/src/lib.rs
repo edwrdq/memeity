@@ -4,6 +4,8 @@
 mod clipboard;
 mod config;
 mod dupes;
+#[cfg(feature = "semantic")]
+mod embed;
 mod gifs;
 mod fuzzytext;
 mod google;
@@ -13,8 +15,12 @@ mod import;
 mod index;
 mod insert;
 mod library;
+#[cfg(feature = "ocr")]
+mod models;
 mod ocr;
+mod semantic;
 mod settings;
+mod smart;
 mod sidecar;
 mod sync;
 mod tags;
@@ -45,6 +51,9 @@ use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 const PANE: &str = "pane";
+/// The first-run wizard's version. Raise it when it gains questions: devices that already
+/// answered an older one are then asked only the new ones (see `wizard_due`).
+const WIZARD_VERSION: u32 = 1;
 /// Log file name (without extension) in the OS log folder.
 const LOG_FILE: &str = "memeity";
 const CLIENT_FILE: &str = "google-client.json";
@@ -72,6 +81,8 @@ pub struct AppState {
     /// Wakes the background OCR/indexing worker.
     pub text_tx: std::sync::mpsc::Sender<()>,
     pub ocr_status: Mutex<textindex::OcrStatus>,
+    /// Smart search and tags: the model, what's embedded, progress (see smart.rs).
+    pub smart: smart::State,
     /// Memes this device just downloaded from Drive, and when. OCR waits a little for
     /// their sidecars (the device that added them is already reading their text).
     pub arrived: Mutex<std::collections::HashMap<String, std::time::Instant>>,
@@ -173,6 +184,9 @@ struct Status {
     theme: Option<config::Theme>,
     /// The first-run feature tour should play in the pane.
     tour: bool,
+    /// The setup wizard is due, before the tour: "full" (a new device: every question) or
+    /// "smart" (one that's been using memeity: just what's new). See `wizard_due`.
+    wizard: Option<&'static str>,
     /// Linux Wayland: no global shortcut or pasting into other apps (settings::wayland).
     wayland: bool,
     /// Linux: the command a desktop shortcut can run to open the pane.
@@ -268,6 +282,26 @@ fn set_rounded(win: &WebviewWindow, rounded: bool) {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn set_rounded(_win: &WebviewWindow, _rounded: bool) {}
 
+/// Which setup wizard this device should see, if any (see `wizard_for`).
+fn wizard_due(app: &AppHandle) -> Option<&'static str> {
+    wizard_for(&config(app), cfg!(feature = "semantic"))
+}
+
+/// New devices (the tour is still due) get every question; one that's been in use only gets
+/// the questions added since it last ran the wizard. `Some(0)` is "run it again" (Settings >
+/// About). `smart_runs`: whether this build can run smart search, the only question added
+/// since the first wizard, so there's nothing to ask a build that can't.
+fn wizard_for(cfg: &Config, smart_runs: bool) -> Option<&'static str> {
+    cfg.drive_folder.as_ref()?;
+    match cfg.wizard {
+        Some(v) if v >= WIZARD_VERSION => None,
+        Some(0) => Some("full"),
+        Some(_) => smart_runs.then_some("smart"),
+        None if cfg.toured == Some(false) => Some("full"),
+        None => smart_runs.then_some("smart"),
+    }
+}
+
 fn status(app: &AppHandle) -> Status {
     apply_window_mode(app);
     let state = app.state::<AppState>();
@@ -306,6 +340,7 @@ fn status(app: &AppHandle) -> Status {
         scroll_reset_secs: settings::scroll_reset_secs(app),
         theme: config(app).theme,
         tour: config(app).toured == Some(false),
+        wizard: wizard_due(app),
         wayland: settings::wayland(),
         launch_command: settings::launch_command(),
         version: app.package_info().version.to_string(),
@@ -718,6 +753,11 @@ fn search(app: AppHandle, query: String, offset: Option<usize>, limit: usize) ->
             let bonus = library::fuzzy_text_bonus(0);
             text_bonus.entry(rel.clone()).and_modify(|b| *b = (*b).max(bonus)).or_insert(bonus);
         }
+    }
+    // What each meme is *about* (smart search): matches words that aren't in the picture or the
+    // filename, and adds to ones that are.
+    for (rel, bonus) in smart::query_bonuses(&app, &query) {
+        *text_bonus.entry(rel).or_insert(0) += bonus;
     }
     let usage = state
         .index
@@ -1303,6 +1343,24 @@ fn replay_tour(app: AppHandle) {
     show_pane(&app);
 }
 
+/// The setup wizard was finished or skipped: don't show it again (until it has new questions).
+#[tauri::command]
+fn finish_wizard(app: AppHandle) {
+    update_config(&app, |c| c.wizard = Some(WIZARD_VERSION));
+    let _ = app.emit("status-changed", ());
+}
+
+/// Settings > About > "Run setup again": opens the pane with the whole wizard.
+#[tauri::command]
+fn replay_wizard(app: AppHandle) {
+    if !is_ready(&app) {
+        return;
+    }
+    update_config(&app, |c| c.wizard = Some(0));
+    let _ = app.emit("status-changed", ());
+    show_pane(&app);
+}
+
 /// Signed in but no library folder yet (e.g. the first attempt failed offline): retry.
 #[tauri::command]
 async fn setup_drive_folder(app: AppHandle) -> Result<Status, String> {
@@ -1611,6 +1669,8 @@ pub fn run() {
             setup_drive_folder,
             finish_tour,
             replay_tour,
+            finish_wizard,
+            replay_wizard,
             sync_now,
             copy_diagnostics,
             report_problem,
@@ -1633,6 +1693,13 @@ pub fn run() {
             tags::update_tag,
             tags::delete_tag,
             tags::set_tags,
+            smart::get_smart,
+            smart::set_smart,
+            smart::suggest_tags,
+            smart::dismiss_suggestion,
+            smart::auto_tag_report,
+            smart::undo_auto_tags,
+            smart::remove_smart_data,
             settings::reread_all_text,
             settings::open_link,
             import::import_bytes,
@@ -1680,6 +1747,7 @@ pub fn run() {
                 tags: Mutex::new(Default::default()),
                 text_tx,
                 ocr_status: Mutex::new(textindex::OcrStatus { state: "idle", ..Default::default() }),
+                smart: smart::State::default(),
                 arrived: Mutex::new(Default::default()),
                 pending_deletes: Mutex::new(Default::default()),
                 update: Mutex::new(None),
@@ -1714,6 +1782,8 @@ pub fn run() {
                     cache.set(&rel, &text);
                 }
             }
+
+            smart::init(&handle);
 
             setup_tray(&handle)?;
             #[cfg(windows)]
@@ -1775,7 +1845,34 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_app_url;
+    use super::{is_app_url, wizard_for, Config, DriveFolder, WIZARD_VERSION};
+
+    fn set_up(toured: Option<bool>, wizard: Option<u32>) -> Config {
+        Config {
+            drive_folder: Some(DriveFolder { id: "x".into(), name: "memeity".into() }),
+            toured,
+            wizard,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_new_device_gets_every_question_and_an_old_one_only_the_new() {
+        // Just set up: the tour is due, and so is the whole wizard.
+        assert_eq!(wizard_for(&set_up(Some(false), None), true), Some("full"));
+        // Been using memeity since before the wizard existed: just the new questions.
+        assert_eq!(wizard_for(&set_up(Some(true), None), true), Some("smart"));
+        // ...unless this build has nothing new to ask.
+        assert_eq!(wizard_for(&set_up(Some(true), None), false), None);
+        // Finished it: never again, until it gains questions.
+        assert_eq!(wizard_for(&set_up(Some(true), Some(WIZARD_VERSION)), true), None);
+        assert_eq!(wizard_for(&set_up(Some(true), Some(WIZARD_VERSION + 1)), true), None);
+        // "Run setup again" is always the whole thing.
+        assert_eq!(wizard_for(&set_up(Some(true), Some(0)), true), Some("full"));
+        assert_eq!(wizard_for(&set_up(Some(true), Some(0)), false), Some("full"));
+        // Not set up yet: the sign-in comes first.
+        assert_eq!(wizard_for(&Config::default(), true), None);
+    }
 
     #[test]
     fn only_the_app_itself_can_load() {

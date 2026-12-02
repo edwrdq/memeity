@@ -59,6 +59,47 @@ pub struct Config {
     /// devices set up before the tour existed, that's settled as seen at startup.
     #[serde(default)]
     pub toured: Option<bool>,
+    /// Smart search and tags (Settings, and the first-run wizard).
+    #[serde(default)]
+    pub smart: Smart,
+    /// The newest first-run wizard this device has been through (see `WIZARD_VERSION` in
+    /// lib.rs). None = never; an older number means there are new questions to ask.
+    #[serde(default)]
+    pub wizard: Option<u32>,
+}
+
+/// Smart search and tags (see embed.rs, semantic.rs, smart.rs). Per device: it needs a model
+/// downloaded here, and each device decides for itself whether to spend the CPU on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Smart {
+    /// Search by meaning, and everything built on it. Off until chosen (the first-run
+    /// wizard or Settings > Smart search): it downloads a model and works in the background.
+    #[serde(default)]
+    pub enabled: bool,
+    /// What memeity does about tags once it's on: "off" | "suggest" | "auto".
+    #[serde(default = "default_tags")]
+    pub tags: String,
+    /// How readily it suggests or applies a tag: "careful" | "balanced" | "eager".
+    #[serde(default = "default_sensitivity")]
+    pub sensitivity: String,
+    /// When "auto" was chosen (Unix ms): only memes added since then are tagged automatically,
+    /// not the library you already had.
+    #[serde(default)]
+    pub auto_since: Option<i64>,
+}
+
+fn default_tags() -> String {
+    "suggest".into()
+}
+
+fn default_sensitivity() -> String {
+    "balanced".into()
+}
+
+impl Default for Smart {
+    fn default() -> Self {
+        Smart { enabled: false, tags: default_tags(), sensitivity: default_sensitivity(), auto_since: None }
+    }
 }
 
 /// Tracks when the one-time star prompt is due. Per device, like the rest of the config.

@@ -176,7 +176,7 @@ fn find_by_name(app: &AppHandle, name: &str) -> Option<TagFile> {
     app.state::<AppState>().tags.lock().unwrap().values().find(|t| t.name == name).cloned()
 }
 
-fn changed(app: &AppHandle) {
+pub(crate) fn changed(app: &AppHandle) {
     let _ = app.emit("tags-changed", ());
     sync::trigger(app); // upload the tag file / sidecars
 }
@@ -312,9 +312,10 @@ fn edit_sidecar(app: &AppHandle, root: &Path, md5: &str, edit: impl FnOnce(&mut 
     if sc.tags == before {
         return Ok(());
     }
+    sc.tags_edited(&before);
     sidecar::write(root, md5, &sc).map_err(|e| format!("Couldn't save: {e}"))?;
     if let Some(idx) = app.state::<AppState>().index.lock().unwrap().as_ref() {
-        idx.set_meme_tags(md5, &sc.tags).map_err(|e| e.to_string())?;
+        idx.set_meme_tags(md5, &sc.tags, &sc.auto_tags).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

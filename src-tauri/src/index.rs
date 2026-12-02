@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS usage (
     score     REAL NOT NULL,
     last_used INTEGER NOT NULL
 );
+-- What each image (by content hash) means, as a CLIP embedding (see embed.rs): 512 signed
+-- bytes. `engine` says which model made it; ones from another model are never compared.
+CREATE TABLE IF NOT EXISTS embeddings (
+    md5    TEXT PRIMARY KEY,
+    engine TEXT NOT NULL,
+    vec    BLOB NOT NULL
+);
 -- Pinned memes (by content hash), mirrored from their sidecars.
 CREATE TABLE IF NOT EXISTS pins (
     md5 TEXT PRIMARY KEY
@@ -38,6 +45,13 @@ CREATE TABLE IF NOT EXISTS pins (
 -- Which tags (by id, see tags.rs) each image (by content hash) has, mirrored from
 -- the sidecars.
 CREATE TABLE IF NOT EXISTS meme_tags (
+    md5 TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (md5, tag)
+);
+-- Which of those tags memeity applied by itself (smart.rs), mirrored from the sidecars'
+-- `auto_tags`: tag suggestions learn only from the tags you chose.
+CREATE TABLE IF NOT EXISTS auto_tags (
     md5 TEXT NOT NULL,
     tag TEXT NOT NULL,
     PRIMARY KEY (md5, tag)
@@ -160,6 +174,8 @@ impl Index {
             self.conn.execute("DELETE FROM meme_fts WHERE rowid = ?1", [id])?;
             self.conn.execute("DELETE FROM memes WHERE id = ?1", [id])?;
         }
+        // Embeddings follow content: forget those no remaining meme has.
+        self.conn.execute("DELETE FROM embeddings WHERE md5 NOT IN (SELECT md5 FROM memes)", [])?;
         Ok(())
     }
 
@@ -215,13 +231,19 @@ impl Index {
         Ok(())
     }
 
-    /// Replaces a meme's tags (by content hash) with `tags` (ids).
-    pub fn set_meme_tags(&self, md5: &str, tags: &[String]) -> rusqlite::Result<()> {
+    /// Replaces a meme's tags (by content hash) with `tags` (ids), of which `auto` are the
+    /// ones memeity applied by itself.
+    pub fn set_meme_tags(&self, md5: &str, tags: &[String], auto: &[String]) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM meme_tags WHERE md5 = ?1", [md5])?;
+        tx.execute("DELETE FROM auto_tags WHERE md5 = ?1", [md5])?;
         {
             let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO meme_tags (md5, tag) VALUES (?1, ?2)")?;
             for tag in tags {
+                insert.execute(params![md5, tag])?;
+            }
+            let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO auto_tags (md5, tag) VALUES (?1, ?2)")?;
+            for tag in auto.iter().filter(|t| tags.contains(t)) {
                 insert.execute(params![md5, tag])?;
             }
         }
@@ -230,7 +252,19 @@ impl Index {
 
     /// Tag ids per library-relative path, for memes that have any.
     pub fn tags_by_rel(&self) -> rusqlite::Result<HashMap<String, Vec<String>>> {
-        let mut stmt = self.conn.prepare_cached("SELECT m.rel, t.tag FROM meme_tags t JOIN memes m ON m.md5 = t.md5")?;
+        self.collect_tags("SELECT m.rel, t.tag FROM meme_tags t JOIN memes m ON m.md5 = t.md5")
+    }
+
+    /// Like `tags_by_rel`, but only the tags you chose (not ones memeity applied by itself).
+    pub fn hand_tags_by_rel(&self) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+        self.collect_tags(
+            "SELECT m.rel, t.tag FROM meme_tags t JOIN memes m ON m.md5 = t.md5
+             WHERE NOT EXISTS (SELECT 1 FROM auto_tags a WHERE a.md5 = t.md5 AND a.tag = t.tag)",
+        )
+    }
+
+    fn collect_tags(&self, sql: &str) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         for row in rows {
@@ -319,6 +353,65 @@ impl Index {
     pub fn set_phash(&self, rel: &str, phash: u64) -> rusqlite::Result<()> {
         // Stored as SQLite's signed 64-bit integer; same bits.
         self.conn.execute("UPDATE memes SET phash = ?2 WHERE rel = ?1", params![rel, phash as i64])?;
+        Ok(())
+    }
+
+    /// Stores what a picture means (by content hash), from this device or another's sidecar.
+    pub fn set_embedding(&self, md5: &str, engine: &str, vec: &[u8]) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO embeddings (md5, engine, vec) VALUES (?1, ?2, ?3)
+             ON CONFLICT(md5) DO UPDATE SET engine = ?2, vec = ?3",
+            params![md5, engine, vec],
+        )?;
+        Ok(())
+    }
+
+    /// Memes (relative path, content hash) with no embedding from `engine` yet.
+    pub fn missing_embeddings(&self, engine: &str) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.rel, m.md5 FROM memes m
+             LEFT JOIN embeddings e ON e.md5 = m.md5 AND e.engine = ?1
+             WHERE e.md5 IS NULL",
+        )?;
+        let rows = stmt.query_map([engine], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Every meme's embedding from `engine`, by relative path (several paths can share one).
+    pub fn embeddings(&self, engine: &str) -> rusqlite::Result<Vec<(String, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.rel, e.vec FROM embeddings e JOIN memes m ON m.md5 = e.md5 WHERE e.engine = ?1",
+        )?;
+        let rows = stmt.query_map([engine], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// How many memes have an embedding from `engine`.
+    pub fn embedded_count(&self, engine: &str) -> rusqlite::Result<usize> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM memes m JOIN embeddings e ON e.md5 = m.md5 WHERE e.engine = ?1",
+                [engine],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+    }
+
+    /// How many tags memeity applied by itself are still on memes in the library.
+    pub fn auto_tag_count(&self) -> rusqlite::Result<usize> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_tags a JOIN meme_tags t ON t.md5 = a.md5 AND t.tag = a.tag
+                 WHERE a.md5 IN (SELECT md5 FROM memes)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+    }
+
+    /// Forgets every embedding (turning semantic search off for good, or starting over).
+    pub fn clear_embeddings(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM embeddings", [])?;
         Ok(())
     }
 
@@ -492,14 +585,43 @@ mod tests {
         idx.upsert_file("a.png", 1, 1, "aaa").unwrap();
         idx.upsert_file("copy of a.png", 1, 1, "aaa").unwrap();
         idx.upsert_file("b.png", 1, 1, "bbb").unwrap();
-        idx.set_meme_tags("aaa", &["t1".into(), "t2".into()]).unwrap();
-        idx.set_meme_tags("bbb", &["t1".into()]).unwrap();
+        idx.set_meme_tags("aaa", &["t1".into(), "t2".into()], &["t2".into()]).unwrap();
+        idx.set_meme_tags("bbb", &["t1".into()], &[]).unwrap();
         let by_rel = idx.tags_by_rel().unwrap();
         assert_eq!(by_rel["copy of a.png"].len(), 2, "same image, same tags");
+        assert_eq!(idx.hand_tags_by_rel().unwrap()["a.png"], ["t1"], "automatic tags aren't yours");
         assert_eq!(idx.tag_counts().unwrap()["t1"], 3);
-        idx.set_meme_tags("aaa", &[]).unwrap();
+        idx.set_meme_tags("aaa", &[], &[]).unwrap();
         assert!(!idx.tags_by_rel().unwrap().contains_key("a.png"));
         assert_eq!(idx.memes_with_tag("t1").unwrap(), vec!["bbb"]);
+    }
+
+    #[test]
+    fn embeddings_follow_content_and_engine() {
+        let idx = Index::in_memory();
+        idx.upsert_file("a.png", 1, 1, "aaa").unwrap();
+        idx.upsert_file("copy of a.png", 1, 1, "aaa").unwrap();
+        idx.upsert_file("b.png", 1, 1, "bbb").unwrap();
+        assert_eq!(idx.missing_embeddings("e1").unwrap().len(), 3);
+
+        idx.set_embedding("aaa", "e1", &[1, 2, 3]).unwrap();
+        let missing: Vec<String> = idx.missing_embeddings("e1").unwrap().into_iter().map(|(rel, _)| rel).collect();
+        assert_eq!(missing, vec!["b.png"], "both files with the same content have it");
+        assert_eq!(idx.embedded_count("e1").unwrap(), 2);
+        assert_eq!(idx.embeddings("e1").unwrap().len(), 2);
+
+        // Another model's embedding doesn't count (and is replaced once ours arrives).
+        assert_eq!(idx.missing_embeddings("e2").unwrap().len(), 3);
+        idx.set_embedding("aaa", "e2", &[9]).unwrap();
+        assert!(idx.embeddings("e1").unwrap().is_empty());
+        assert_eq!(idx.embeddings("e2").unwrap()[0].1, vec![9]);
+
+        // Forgotten with the last meme that has the content.
+        idx.retain(&HashSet::from(["copy of a.png".to_string()])).unwrap();
+        assert_eq!(idx.embeddings("e2").unwrap().len(), 1);
+        idx.retain(&HashSet::new()).unwrap();
+        assert!(idx.embeddings("e2").unwrap().is_empty());
+        idx.clear_embeddings().unwrap();
     }
 
     #[test]

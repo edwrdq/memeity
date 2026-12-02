@@ -6,6 +6,8 @@
 //!      device, so each image is OCR'd once, ever, across all devices),
 //!   2. otherwise runs OCR, writes the sidecar (which then syncs to Drive), and indexes it.
 //!
+//! After the text, it embeds the memes for smart search (smart.rs), when that's switched on.
+//!
 //! It also re-reads a sidecar whenever its file changes, which is how tags and pins
 //! set on another device reach this device's search, and it re-reads (with
 //! OCR) any meme whose text came from an older engine, so upgrades apply everywhere.
@@ -54,9 +56,11 @@ pub fn spawn(app: AppHandle, rx: Receiver<()>) {
         let mut engine: Option<Engine> = None;
         // OCR failures so far, per meme (relative path).
         let mut failures: HashMap<String, u32> = HashMap::new();
+        // Smart search's model (when it's on): see smart.rs.
+        let mut smart_worker = crate::smart::Worker::default();
         while rx.recv().is_ok() {
             while rx.try_recv().is_ok() {} // coalesce
-            if let Err(e) = run(&app, &rx, &mut engine, &mut failures) {
+            if let Err(e) = run(&app, &rx, &mut engine, &mut failures, &mut smart_worker) {
                 log::warn!("text indexing: {e}");
             }
         }
@@ -97,6 +101,7 @@ fn run(
     rx: &Receiver<()>,
     engine: &mut Option<Engine>,
     failures: &mut HashMap<String, u32>,
+    smart_worker: &mut crate::smart::Worker,
 ) -> Result<(), String> {
     let Some((_, root)) = sync_target(app) else { return Ok(()) };
     let (memes, thumb_keys): (Vec<(String, PathBuf)>, HashSet<String>) = {
@@ -172,7 +177,7 @@ fn run(
         let sc = sidecar::read(&root, &md5);
         if let Some(sc) = &sc {
             // Pinned/unpinned or tagged on any device.
-            with_index(app, |idx| idx.set_pinned(&md5, sc.pinned).and_then(|_| idx.set_meme_tags(&md5, &sc.tags)))?;
+            with_index(app, |idx| idx.set_pinned(&md5, sc.pinned).and_then(|_| idx.set_meme_tags(&md5, &sc.tags, &sc.auto_tags)))?;
             changed = true;
             tags_touched = true;
         }
@@ -217,6 +222,7 @@ fn run(
 
     if pending.is_empty() {
         set_status(app, OcrStatus { state: "idle", ..Default::default() });
+        crate::smart::pass(app, &root, rx, smart_worker, &waiting);
         fill_phashes(app, &root, rx);
         prune_thumbs(app, &thumb_keys);
         return Ok(());
@@ -311,6 +317,7 @@ fn run(
     if rerun {
         trigger(app);
     } else {
+        crate::smart::pass(app, &root, rx, smart_worker, &waiting);
         fill_phashes(app, &root, rx);
         prune_thumbs(app, &thumb_keys);
     }

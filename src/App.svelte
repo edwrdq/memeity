@@ -5,6 +5,7 @@
   import { SvelteMap } from "svelte/reactivity";
   import Setup from "./Setup.svelte";
   import Tour from "./Tour.svelte";
+  import Wizard from "./Wizard.svelte";
   import { applyTheme, type ThemeChoice } from "./themes";
   import logo from "./assets/logo.png";
 
@@ -24,6 +25,9 @@
     tags: string[];
   };
   type Tag = { id: string; name: string; color: string; count: number };
+  /** A tag memeity thinks fits (smart search): `similar` = memes you tagged look like it,
+   * `name` = the tag's name describes it. */
+  type Suggestion = { tag: string; name: string; confidence: number; basis: "similar" | "name"; memes: number };
   type SearchResult = { hits: Hit[]; total: number; micros: number };
   type DriveFolder = { id: string; name: string };
   type SyncStatus = {
@@ -49,6 +53,11 @@
     theme: ThemeChoice | null;
     /** The first-run feature tour is due (see Tour.svelte). */
     tour: boolean;
+    /** The setup wizard is due, before the tour (see Wizard.svelte): every question on a new
+     * device, only the new ones on one that's been in use. */
+    wizard: "full" | "smart" | null;
+    /** Start at login (asked by the wizard). */
+    autostart: boolean;
     /** Linux Wayland: memeity can't paste into other apps, only copy. */
     wayland: boolean;
   };
@@ -213,7 +222,16 @@
   let pickerList: HTMLDivElement | undefined = $state();
   const PICKER_W = 260;
 
-  type PickerRow = { kind: "tag"; tag: Tag; state: "all" | "some" | "none" } | { kind: "create"; name: string };
+  type PickerRow =
+    | { kind: "tag"; tag: Tag; state: "all" | "some" | "none" }
+    | { kind: "suggest"; tag: Tag; basis: Suggestion["basis"] }
+    | { kind: "create"; name: string };
+
+  /** Tags memeity suggests for the memes in the picker (asked for when it opens). */
+  let pickerSuggestions = $state<Suggestion[]>([]);
+  /** Which opening of the picker the suggestions belong to (a late answer for an earlier one
+   * is dropped). A counter, not the picker object: `$state` hands out proxies of those. */
+  let pickerOpened = 0;
 
   const pickerTargets = $derived(
     (picker?.paths ?? []).map((p) => hits.find((h) => h.path === p) ?? marked.get(p)).filter((h): h is Hit => !!h),
@@ -230,7 +248,13 @@
       // Names starting with what's typed first.
       .sort((a, b) => Number(!a.tag.name.startsWith(q)) - Number(!b.tag.name.startsWith(q)));
     if (q && !tagList.some((t) => t.name === q)) rows.push({ kind: "create", name: q });
-    return rows;
+    // Suggestions first, unless the memes already have the tag (e.g. just accepted).
+    const suggested: PickerRow[] = pickerSuggestions
+      .filter((sg) => !q || sg.name.includes(q))
+      .map((sg) => ({ sg, tag: tagById.get(sg.tag) }))
+      .filter(({ tag }) => tag && !pickerTargets.every((h) => h.tags.includes(tag.id)))
+      .map(({ sg, tag }) => ({ kind: "suggest", tag: tag!, basis: sg.basis }));
+    return [...suggested, ...rows];
   });
 
   $effect(() => {
@@ -248,11 +272,26 @@
     if (!targets.length || stage !== "ready") return;
     menu = null;
     confirmDelete = null;
+    const opened = ++pickerOpened;
     picker = { paths: targets };
     pickerQuery = "";
     pickerSel = 0;
+    pickerSuggestions = [];
+    // Smart search's suggestions arrive a moment later; the list is usable meanwhile.
+    invoke<Suggestion[]>("suggest_tags", { paths: targets })
+      .then((found) => {
+        if (picker && opened === pickerOpened) pickerSuggestions = found;
+      })
+      .catch(() => {});
     await tick();
     pickerInput?.focus();
+  }
+
+  /** "Not this one": this tag is never suggested for these memes again. */
+  async function dismissSuggestion(row: PickerRow & { kind: "suggest" }) {
+    if (!picker) return;
+    pickerSuggestions = pickerSuggestions.filter((sg) => sg.tag !== row.tag.id);
+    await invoke("dismiss_suggestion", { paths: picker.paths, tag: row.tag.id }).catch((e) => (error = String(e)));
   }
 
   function closePicker() {
@@ -282,6 +321,9 @@
         const tag = await invoke<Tag>("create_tag", { name: row.name });
         [id, name, adding] = [tag.id, tag.name, true];
         pickerQuery = "";
+      } else if (row.kind === "suggest") {
+        [id, name, adding] = [row.tag.id, row.tag.name, true];
+        pickerSuggestions = pickerSuggestions.filter((sg) => sg.tag !== id);
       } else {
         [id, name] = [row.tag.id, row.tag.name];
         adding = row.state !== "all"; // some or none: add to the rest; all: take it off
@@ -323,6 +365,10 @@
     } else if (e.key === "Enter") {
       e.preventDefault();
       applyPickerRow(pickerRows[pickerSel]);
+    } else if (e.key === "Delete" && !pickerQuery && pickerRows[pickerSel]?.kind === "suggest") {
+      // Delete (not Backspace, which is pressed in an empty box out of habit) dismisses it.
+      e.preventDefault();
+      dismissSuggestion(pickerRows[pickerSel] as PickerRow & { kind: "suggest" });
     } else if (ctrl && e.key.toLowerCase() === "z" && !e.shiftKey && !pickerQuery && lastUndo) {
       // Nothing typed to undo: undo the last tag change instead.
       e.preventDefault();
@@ -1927,6 +1973,12 @@
     }
   }
 
+  /** The setup wizard was finished or skipped (its answers are saved as they're given). */
+  function finishWizard() {
+    if (status) status = { ...status, wizard: null };
+    invoke("finish_wizard").catch((e) => (error = String(e)));
+  }
+
   /** The tour was finished or skipped: don't show it again (Settings > About replays it). */
   function finishTour() {
     if (status) status = { ...status, tour: false };
@@ -2707,7 +2759,14 @@
     </div>
   {/if}
 
-  {#if stage === "ready" && status?.tour && !editing}
+  {#if stage === "ready" && status?.wizard && !editing}
+    <Wizard
+      variant={status.wizard}
+      {status}
+      onStatus={(next) => (status = status && { ...status, ...next, wizard: status.wizard })}
+      onDone={finishWizard}
+    />
+  {:else if stage === "ready" && status?.tour && !editing}
     <Tour shortcut={status.shortcut} {pasteFirst} {canPaste} onDone={finishTour} />
   {/if}
 
@@ -2843,7 +2902,12 @@
       autocomplete="off"
     />
     <div class="picker-list" bind:this={pickerList} role="menu">
-      {#each pickerRows as row, n (row.kind === "tag" ? row.tag.id : `create:${row.name}`)}
+      {#each pickerRows as row, n (row.kind === "create" ? `create:${row.name}` : `${row.kind}:${row.tag.id}`)}
+        {#if row.kind === "suggest" && pickerRows[n - 1]?.kind !== "suggest"}
+          <p class="picker-section">Suggested</p>
+        {:else if row.kind === "tag" && pickerRows[n - 1]?.kind === "suggest"}
+          <p class="picker-section">All tags</p>
+        {/if}
         <button
           role="menuitemcheckbox"
           aria-checked={row.kind === "tag" ? (row.state === "some" ? "mixed" : row.state === "all") : false}
@@ -2861,6 +2925,27 @@
             <span class="tag-dot" data-color={row.tag.color}></span>
             <span class="picker-name">{row.tag.name}</span>
             <span class="keys">{row.tag.count}</span>
+          {:else if row.kind === "suggest"}
+            <span class="check suggest" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z" /></svg>
+            </span>
+            <span class="tag-dot" data-color={row.tag.color}></span>
+            <span
+              class="picker-name"
+              title={row.basis === "name" ? "The tag's name describes this meme" : "Looks like memes you've tagged this"}
+            >{row.tag.name}</span>
+            <span
+              class="dismiss"
+              role="button"
+              tabindex="-1"
+              title="Not this one"
+              aria-label="Don't suggest {row.tag.name} for this meme"
+              onclick={(e) => {
+                e.stopPropagation();
+                dismissSuggestion(row);
+              }}
+              onkeydown={(e) => e.key === "Enter" && dismissSuggestion(row)}
+            >×</span>
           {:else}
             <span class="check plus">+</span>
             <span class="picker-name">Create <b>{row.name}</b></span>
@@ -2870,7 +2955,11 @@
         <p class="picker-empty">{tagList.length ? "No tags match." : "No tags yet."}</p>
       {/each}
     </div>
-    <p class="picker-hint"><kbd>↵</kbd> toggle <kbd>Esc</kbd> done <span class="spacer"></span> right-click to edit</p>
+    {#if pickerRows[pickerSel]?.kind === "suggest" && !pickerQuery}
+      <p class="picker-hint"><kbd>↵</kbd> add <kbd>Del</kbd> not this one <span class="spacer"></span> <kbd>Esc</kbd> done</p>
+    {:else}
+      <p class="picker-hint"><kbd>↵</kbd> toggle <kbd>Esc</kbd> done <span class="spacer"></span> right-click to edit</p>
+    {/if}
   </div>
 {/if}
 
@@ -4153,6 +4242,45 @@
     color: var(--muted-fg);
     font-size: 13px;
     line-height: 1;
+  }
+
+  .picker-section {
+    margin: 6px 6px 2px;
+    color: var(--muted-fg);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .picker-section:first-child {
+    margin-top: 2px;
+  }
+
+  /* A suggestion: a sparkle where the checkbox would be, and a × to turn it down. */
+  .check.suggest {
+    border-style: dashed;
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .dismiss {
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    border-radius: 4px;
+    color: var(--muted-fg);
+    font-size: 14px;
+    line-height: 1;
+    opacity: 0.6;
+  }
+
+  .dismiss:hover {
+    background: var(--muted);
+    color: var(--fg);
+    opacity: 1;
   }
 
   .picker-empty {

@@ -737,16 +737,38 @@ fn merge_sidecars(
         None => merged.pinned |= local.pinned,
     }
 
-    let added_here = |t: &String| base.is_none_or(|b| !b.tags.contains(t));
-    let removed_here = |t: &String| base.is_some_and(|b| b.tags.contains(t)) && !local.tags.contains(t);
-    merged.tags.retain(|t| !removed_here(t));
-    for t in local.tags.iter().filter(|t| added_here(t)) {
-        if !merged.tags.contains(t) {
-            merged.tags.push(t.clone());
-        }
+    merged.tags = merge_set(base.map(|b| &b.tags), &local.tags, merged.tags);
+    // Which tags were auto-applied, and which suggestions were turned down, merge like
+    // tags do: each device's additions and removals both count.
+    merged.auto_tags = merge_set(base.map(|b| &b.auto_tags), &local.auto_tags, merged.auto_tags);
+    merged.dismissed_tags = merge_set(base.map(|b| &b.dismissed_tags), &local.dismissed_tags, merged.dismissed_tags);
+    // A tag that isn't on the meme can't have been auto-applied to it.
+    let tags = merged.tags.clone();
+    merged.auto_tags.retain(|t| tags.contains(t));
+
+    // The embedding is derived data, never edited: keep Drive's unless it's from another
+    // model and this device's is current.
+    let current = |sc: &Option<sidecar::Clip>| sc.as_ref().is_some_and(|c| c.engine == sidecar::CLIP_ENGINE);
+    if !current(&merged.clip) && (current(&local.clip) || merged.clip.is_none()) {
+        merged.clip = local.clip.clone();
     }
 
     (merged != *drive).then_some(merged)
+}
+
+/// Three-way merge of a list treated as a set: what this device added since `base` is
+/// added to `drive`'s list, and what it removed is taken out. (With no `base`, nothing
+/// counts as removed.)
+fn merge_set(base: Option<&Vec<String>>, local: &[String], mut drive: Vec<String>) -> Vec<String> {
+    let added_here = |t: &String| base.is_none_or(|b| !b.contains(t));
+    let removed_here = |t: &String| base.is_some_and(|b| b.contains(t)) && !local.contains(t);
+    drive.retain(|t| !removed_here(t));
+    for t in local.iter().filter(|t| added_here(t)) {
+        if !drive.contains(t) {
+            drive.push(t.clone());
+        }
+    }
+    drive
 }
 
 // ---------- sidecars as last synced ----------
@@ -2077,6 +2099,78 @@ mod tests {
         assert!(!merged.pinned, "unpinned here stays unpinned");
         assert_eq!(merged.tags, ["cat"]);
         cleanup(&root);
+    }
+
+    fn sc_with(f: impl FnOnce(&mut sidecar::Sidecar)) -> sidecar::Sidecar {
+        let mut sc = sidecar::Sidecar::default();
+        f(&mut sc);
+        sc
+    }
+
+    fn clip(engine: &str, v: &str) -> Option<sidecar::Clip> {
+        Some(sidecar::Clip { engine: engine.into(), v: v.into() })
+    }
+
+    #[test]
+    fn auto_tags_and_dismissals_merge_per_device_changes() {
+        let base = sc_with(|s| {
+            s.tags = vec!["cat".into(), "dog".into()];
+            s.auto_tags = vec!["dog".into()];
+        });
+        // Here: dismissed a suggestion. There: nothing about tags, but a new auto tag.
+        let local = sc_with(|s| {
+            s.tags = vec!["cat".into(), "dog".into()];
+            s.auto_tags = vec!["dog".into()];
+            s.dismissed_tags = vec!["fish".into()];
+        });
+        let drive = sc_with(|s| {
+            s.tags = vec!["cat".into(), "dog".into(), "frog".into()];
+            s.auto_tags = vec!["dog".into(), "frog".into()];
+        });
+        let merged = merge_sidecars(&local, &drive, Some(&base)).unwrap();
+        assert_eq!(merged.tags, ["cat", "dog", "frog"]);
+        assert_eq!(merged.auto_tags, ["dog", "frog"]);
+        assert_eq!(merged.dismissed_tags, ["fish"], "the dismissal reaches Drive's copy");
+    }
+
+    #[test]
+    fn removing_an_auto_tag_elsewhere_removes_it_here_too() {
+        let base = sc_with(|s| {
+            s.tags = vec!["dog".into()];
+            s.auto_tags = vec!["dog".into()];
+        });
+        // Drive: you took "dog" off on another device and dismissed it.
+        let drive = sc_with(|s| s.dismissed_tags = vec!["dog".into()]);
+        let local = base.clone();
+        let merged = merge_sidecars(&local, &drive, Some(&base));
+        assert!(merged.is_none(), "this device changed nothing: Drive's copy stands");
+
+        // A stale auto marker can't outlive its tag even if the lists disagree.
+        let local = sc_with(|s| {
+            s.tags = vec!["dog".into()];
+            s.auto_tags = vec!["dog".into(), "ghost".into()];
+        });
+        let drive = sc_with(|s| s.tags = vec!["dog".into()]);
+        let merged = merge_sidecars(&local, &drive, None).unwrap();
+        assert_eq!(merged.auto_tags, ["dog"]);
+    }
+
+    #[test]
+    fn current_embeddings_win_over_other_models() {
+        let cur = sidecar::CLIP_ENGINE;
+        // Drive has none: ours goes up.
+        let local = sc_with(|s| s.clip = clip(cur, "mine"));
+        let merged = merge_sidecars(&local, &sidecar::Sidecar::default(), None).unwrap();
+        assert_eq!(merged.clip, clip(cur, "mine"));
+        // Drive's is from an old model, ours is current: ours replaces it.
+        let drive = sc_with(|s| s.clip = clip("old", "theirs"));
+        assert_eq!(merge_sidecars(&local, &drive, None).unwrap().clip, clip(cur, "mine"));
+        // Both current: Drive's stays (nothing to upload).
+        let drive = sc_with(|s| s.clip = clip(cur, "theirs"));
+        assert!(merge_sidecars(&local, &drive, None).is_none());
+        // Ours is old, Drive's is current: Drive's stays.
+        let local = sc_with(|s| s.clip = clip("old", "mine"));
+        assert!(merge_sidecars(&local, &drive, None).is_none());
     }
 
     #[test]

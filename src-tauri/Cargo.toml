@@ -10,10 +10,13 @@ name = "memeity_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["ocr"]
+default = ["ocr", "semantic"]
 # Reading text in images (PaddleOCR on ONNX Runtime). Turned off only for targets
 # ONNX Runtime has no prebuilt binaries for (Intel Macs); see src/ocr.rs.
 ocr = ["dep:oar-ocr"]
+# Semantic search and tag suggestions: CLIP embeddings on the same ONNX Runtime OCR uses
+# (so it needs the `ocr` feature's runtime, and is off wherever that is). See src/embed.rs.
+semantic = ["ocr", "dep:ort", "dep:tokenizers"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -49,6 +52,10 @@ tauri-plugin-autostart = "2"
 enigo = "0.6"
 # OCR: PaddleOCR (PP-OCRv6) models on ONNX Runtime. Needs Rust 1.95+.
 oar-ocr = { version = "0.10", optional = true }
+# Semantic search: the same ONNX Runtime version oar-ocr links (one copy in the binary).
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std"], optional = true }
+# CLIP's text tokenizer. Pure-Rust regex backend: no C++/oniguruma to build on every target.
+tokenizers = { version = "0.23", default-features = false, features = ["unstable_wasm"], optional = true }
 tauri-plugin-updater = "2"
 log = "0.4"
 tauri-plugin-log = "2"

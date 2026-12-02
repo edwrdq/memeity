@@ -27,14 +27,15 @@ memeity aims to fix this issue by hosting all of your memes on Google Drive - sy
 
 ## Features
 - **Filename and OCR search**:  find your memes however you remember them - or however you don't.
-- **Tags**: color-coded tags that sync everywhere. Select a bunch of memes and tag them at once, then search with `#tag`.
+- **Smart search** (optional): find memes by what they *show*, not just their name or the words in them - try "sleeping cat" or "formula 1". It runs on-device with OpenAI's CLIP model (a one-time ~155 MB download) and syncs between your devices, so each meme is only looked at once. The first-run setup asks whether you want it.
+- **Tags**: color-coded tags that sync everywhere. Select a bunch of memes and tag them at once, then search with `#tag`. With smart search on, memeity can also *suggest* tags when you tag a meme, based on the memes you've already tagged - or tag new memes for you, but only with tags that have proven they guess right on your own memes. Take them all back any time in Settings.
 - **Easy setup with Google Drive**: just log into memeity with Google Drive for a near-instant setup. For your privacy, memeity only sees the files it creates itself and uses only a single folder.
 - **Quickly add memes**: drag and drop, or paste your memes into the pane to instantly process new images!
 - **GIF search**: not in your library yet? Type `!gif` before your search (or press `Ctrl+G`, or `Enter` when nothing matches) to search Tenor, then paste, copy or save the GIF straight from the pane.
 - **Quick & powerful built-in editor**: edit and markup your memes & templates in an instant, right inside the memeity pane.
 - **Automatic updates**: memeity handles all of its own updates, so you'll never have to worry about keeping up to date again.
 - **Cross-platform**: memeity runs on Windows, macOS and Linux (x86-64 and ARM64), with a web-based client planned.
-- **No telemetry**: memeity never phones home - I don't need your data, silly! (The only exception is GIF search: when you search Tenor, your search text goes to Tenor (Google) - and only then.)
+- **No telemetry**: memeity never phones home - I don't need your data, silly! (The exceptions: GIF search, when you search Tenor, sends your search text to Tenor (Google) - and only then; and the one-time model downloads for text recognition and smart search.)
 
 ## Installation
 Grab the [latest release](https://github.com/purestellenium/memeity/releases/latest) for your platform:

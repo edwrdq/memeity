@@ -24,6 +24,31 @@
     last: { downloaded: number; uploaded: number; removed: number };
   };
   type OcrStatus = { state: "idle" | "preparing" | "reading" | "unavailable"; done: number; total: number; message: string | null };
+  type SmartStatus = {
+    state: "off" | "preparing" | "embedding" | "ready" | "unavailable";
+    done: number;
+    total: number;
+    download_pct: number | null;
+    message: string | null;
+    /** Memes that can be searched by meaning. */
+    embedded: number;
+  };
+  type TagMode = "off" | "suggest" | "auto";
+  type Sensitivity = "careful" | "balanced" | "eager";
+  type SmartInfo = {
+    /** False in builds that can't run it at all. */
+    available: boolean;
+    enabled: boolean;
+    tags: TagMode;
+    sensitivity: Sensitivity;
+    status: SmartStatus;
+    download_size: string;
+    downloaded: boolean;
+    /** Tags memeity applied by itself that are still on memes. */
+    auto_tagged: number;
+  };
+  /** How one tag does at guessing the memes you've tagged by hand. */
+  type AutoTagReport = { name: string; hits: number; guesses: number; earned: boolean };
   type Status = {
     stage: "setup" | "signin" | "folder" | "ready";
     account: string | null;
@@ -54,6 +79,7 @@
     { id: "tags", label: "Tags" },
     { id: "account", label: "Account & Sync" },
     { id: "text", label: "Text Search" },
+    { id: "smart", label: "Smart Search" },
     { id: "duplicates", label: "Duplicates" },
     { id: "about", label: "About" },
   ] as const;
@@ -74,6 +100,7 @@
     { section: "general", title: "Pane size", words: "window width height bigger smaller large", find: "Pane size" },
     { section: "general", title: "Scroll back to top", words: "reset position remember", find: "Scroll back to top" },
     { section: "general", title: "Launch at login", words: "startup start boot autostart open automatically", find: "Launch at login" },
+    { section: "about", title: "Run setup again", words: "wizard onboarding first run preferences questions welcome", find: "Run Setup Again" },
     { section: "about", title: "Take the tour", words: "tour onboarding welcome intro tutorial help features guide", find: "Take the Tour" },
     {
       section: "appearance",
@@ -90,6 +117,10 @@
     { section: "account", title: "Memes folder", words: "location path directory drive local", find: "Memes folder" },
     { section: "text", title: "Text in images", words: "ocr read recognition language words", find: "Text in images" },
     { section: "text", title: "Re-read all memes", words: "ocr reread rescan reindex refresh", find: "Re-read all" },
+    { section: "smart", title: "Search by meaning", words: "smart semantic ai clip find similar describe what it shows meaning", find: "Search by meaning" },
+    { section: "smart", title: "Tag suggestions", words: "auto automatic tagging suggest suggestions label sensitivity careful eager", find: "Tags" },
+    { section: "smart", title: "Undo automatic tags", words: "auto remove take back", find: "Take back automatic tags" },
+    { section: "smart", title: "Remove smart search data", words: "delete model download uninstall free space disk", find: "Remove smart search data" },
     { section: "duplicates", title: "Duplicates", words: "dupes identical copies similar clean up delete" },
     { section: "about", title: "Check for updates", words: "update upgrade version new release", find: "Check for Updates" },
     { section: "about", title: "Report a problem", words: "bug issue feedback help broken github", find: "Report a Problem" },
@@ -180,7 +211,67 @@
 
   async function refresh() {
     status = await invoke<Status>("get_status");
+    refreshSmart();
   }
+
+  // ---------- smart search ----------
+
+  let smart = $state<SmartInfo | null>(null);
+  /** Which tags may be automatic: loaded on request (it checks every tagged meme). */
+  let tagReport = $state<AutoTagReport[] | null>(null);
+  let confirmUndoAuto = $state(false);
+  let confirmRemoveSmart = $state(false);
+  /** How many automatic tags were just taken back. */
+  let undone = $state<number | null>(null);
+
+  async function refreshSmart() {
+    smart = await invoke<SmartInfo>("get_smart");
+  }
+
+  const setSmart = (patch: { enabled?: boolean; tags?: TagMode; sensitivity?: Sensitivity }) =>
+    act(async () => {
+      smart = await invoke<SmartInfo>("set_smart", patch);
+      tagReport = null; // the answer depends on the sensitivity
+    });
+
+  const checkTags = () =>
+    act(async () => {
+      tagReport = await invoke<AutoTagReport[]>("auto_tag_report");
+    });
+
+  const undoAutoTags = () =>
+    act(async () => {
+      confirmUndoAuto = false;
+      undone = await invoke<number>("undo_auto_tags");
+      tagReport = null;
+      await refreshSmart();
+    });
+
+  const removeSmartData = () =>
+    act(async () => {
+      confirmRemoveSmart = false;
+      smart = await invoke<SmartInfo>("remove_smart_data");
+    });
+
+  const TAG_MODES: { id: TagMode; label: string; about: string }[] = [
+    { id: "off", label: "Off", about: "memeity won't suggest or add tags." },
+    {
+      id: "suggest",
+      label: "Suggest",
+      about: "When you tag a meme (Ctrl+T), memeity offers tags it thinks fit. You decide: nothing is added without a click.",
+    },
+    {
+      id: "auto",
+      label: "Automatic",
+      about:
+        "Suggestions, plus: when memeity adds a new meme and is very sure, it tags it itself. It only does this for tags it has proven it can guess (see below), and you can take them all back at once.",
+    },
+  ];
+  const SENSITIVITIES: { id: Sensitivity; label: string; about: string }[] = [
+    { id: "careful", label: "Careful", about: "Only when it's very sure. Fewer suggestions, and fewer wrong ones." },
+    { id: "balanced", label: "Balanced", about: "A good middle: most suggestions are right." },
+    { id: "eager", label: "Eager", about: "Suggests more, and is wrong more often." },
+  ];
 
   let diagnosticsCopied = $state(false);
   const copyDiagnostics = () =>
@@ -600,9 +691,9 @@
 
   onMount(() => {
     refresh();
-    const unlisten = ["sync-status", "ocr-status", "library-changed", "update-status"].map((e) =>
-      listen(e, () => refresh()),
-    );
+    const unlisten = ["sync-status", "ocr-status", "library-changed", "update-status"].map((e) => listen(e, () => refresh()));
+    // Fires for every meme embedded and every percent downloaded: only smart search's part.
+    unlisten.push(listen("smart-status", () => refreshSmart()));
     unlisten.push(listen<string | null>("shortcut-captured", (e) => onCaptured(e.payload)));
     // Tags changed in the pane or on another device; counts change with the library.
     unlisten.push(listen("tags-changed", () => tags && loadTags()));
@@ -1081,6 +1172,193 @@
           {/if}
         </div>
       </div>
+    {:else if section === "smart"}
+      <h1>Smart Search</h1>
+
+      {#if smart && !smart.available}
+        <div class="card">
+          <p class="warn">
+            Smart search isn't available in this build of memeity: it needs ONNX Runtime, which has no version for Intel Macs.
+            Everything else works as usual.
+          </p>
+        </div>
+      {:else if smart}
+        <div class="card">
+          <div class="row">
+            <div>
+              <h3>Search by meaning</h3>
+              <p>
+                Find memes by what they show, not only by their name or the words in them. Try “sleeping cat” or “formula 1”.
+              </p>
+              {#if !smart.enabled}
+                <p class="note top">
+                  Off. Turning it on downloads a model once ({smart.download_size}) and then looks at each meme in the
+                  background.
+                </p>
+              {:else if smart.status.state === "preparing"}
+                <p class="note top">{smart.status.message ?? "Getting smart search ready…"}</p>
+              {:else if smart.status.state === "embedding"}
+                <p class="note top">Looking at your memes… {smart.status.done} of {smart.status.total}</p>
+              {:else if smart.status.state === "unavailable"}
+                <p class="warn">{smart.status.message ?? "Smart search couldn't start."}</p>
+              {:else}
+                <p class="note top">
+                  {smart.status.embedded} of {status.count} memes can be searched by meaning.
+                </p>
+              {/if}
+            </div>
+            <button
+              class="switch"
+              role="switch"
+              aria-checked={smart.enabled}
+              aria-label="Search by meaning"
+              onclick={() => setSmart({ enabled: !smart?.enabled })}
+              disabled={busy}
+            ><span></span></button>
+          </div>
+          {#if smart.enabled && smart.status.state === "preparing" && smart.status.download_pct !== null}
+            <div class="progress"><div style:width="{smart.status.download_pct}%"></div></div>
+          {:else if smart.enabled && smart.status.state === "embedding" && smart.status.total > 0}
+            <div class="progress"><div style:width="{(smart.status.done / smart.status.total) * 100}%"></div></div>
+          {/if}
+          <p class="note">
+            It works with OpenAI's CLIP model, which runs entirely on this device. Your memes never leave your computer for
+            this, and memeity still never phones home. Each meme is looked at once: the result syncs to your other devices
+            along with its text.
+          </p>
+        </div>
+
+        <div class="card" class:dim={!smart.enabled}>
+          <div class="row">
+            <div>
+              <h3>Tags</h3>
+              <p>{TAG_MODES.find((m) => m.id === smart?.tags)?.about}</p>
+            </div>
+            <div class="segmented" role="radiogroup" aria-label="Tag suggestions">
+              {#each TAG_MODES as m (m.id)}
+                <button
+                  role="radio"
+                  aria-checked={smart.tags === m.id}
+                  class:on={smart.tags === m.id}
+                  onclick={() => setSmart({ tags: m.id })}
+                  disabled={busy || !smart.enabled}
+                >{m.label}</button>
+              {/each}
+            </div>
+          </div>
+          {#if smart.tags !== "off"}
+            <div class="row sep">
+              <div>
+                <h3>Sensitivity</h3>
+                <p>{SENSITIVITIES.find((m) => m.id === smart?.sensitivity)?.about}</p>
+              </div>
+              <div class="segmented" role="radiogroup" aria-label="Tag sensitivity">
+                {#each SENSITIVITIES as m (m.id)}
+                  <button
+                    role="radio"
+                    aria-checked={smart.sensitivity === m.id}
+                    class:on={smart.sensitivity === m.id}
+                    onclick={() => setSmart({ sensitivity: m.id })}
+                    disabled={busy || !smart.enabled}
+                  >{m.label}</button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          <p class="note">
+            memeity judges how a meme <em>looks</em>. Tags for what you can see (a character, a car, a cat) are guessed well;
+            tags about a joke or a mood (“insult”, “flirty”) are much harder, so those are only ever suggested.
+          </p>
+        </div>
+
+        {#if smart.enabled && smart.tags !== "off"}
+          <div class="card">
+            <div class="row">
+              <div>
+                <h3>Automatic tags</h3>
+                <p>
+                  A tag is added automatically only after it has correctly guessed at least 5 of the memes you tagged
+                  yourself, with hardly a miss.
+                </p>
+              </div>
+              <button class="btn outline sm" onclick={checkTags} disabled={busy}>
+                {tagReport ? "Check again" : "Check my tags"}
+              </button>
+            </div>
+            {#if tagReport}
+              {#if tagReport.length === 0}
+                <p class="note top">You haven't made any tags yet.</p>
+              {:else}
+                <ul class="trust">
+                  {#each tagReport as t (t.name)}
+                    <li>
+                      <span class="name">#{t.name}</span>
+                      <span class="detail">
+                        {#if t.guesses === 0}never guessed it, so far{:else}right {t.hits} of {t.guesses} times{/if}
+                      </span>
+                      <span class="badge" class:earned={t.earned}>{t.earned ? "Can be automatic" : "Suggest only"}</span>
+                    </li>
+                  {/each}
+                </ul>
+                {#if smart.tags !== "auto" && tagReport.some((t) => t.earned)}
+                  <p class="note top">Switch Tags to “Automatic” to let these tag new memes themselves.</p>
+                {:else if smart.tags === "auto" && !tagReport.some((t) => t.earned)}
+                  <p class="note top">
+                    None of your tags can be automatic yet, so memeity will only suggest. This changes as you tag more memes by hand.
+                  </p>
+                {/if}
+              {/if}
+            {/if}
+          </div>
+        {/if}
+
+        {#if smart.auto_tagged > 0 || undone !== null}
+          <div class="card">
+            <div class="row">
+              <div>
+                <h3>Take back automatic tags</h3>
+                <p>
+                  {#if undone !== null}
+                    Removed {undone} automatic {undone === 1 ? "tag" : "tags"}.
+                  {:else}
+                    Remove every tag memeity added by itself that you haven't touched since.
+                  {/if}
+                </p>
+              </div>
+              {#if confirmUndoAuto}
+                <div class="buttons">
+                  <button class="btn ghost sm" onclick={() => (confirmUndoAuto = false)}>Cancel</button>
+                  <button class="btn primary sm" onclick={undoAutoTags} disabled={busy}>Remove them</button>
+                </div>
+              {:else}
+                <button class="btn outline sm" onclick={() => (confirmUndoAuto = true)} disabled={busy}>Take back…</button>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
+        {#if smart.enabled || smart.downloaded}
+          <div class="card">
+            <div class="row">
+              <div>
+                <h3>Remove smart search data</h3>
+                <p>
+                  Turn it off and delete the downloaded model ({smart.download_size}) from this device. Your memes and tags
+                  aren't touched, and you can turn it on again any time.
+                </p>
+              </div>
+              {#if confirmRemoveSmart}
+                <div class="buttons">
+                  <button class="btn ghost sm" onclick={() => (confirmRemoveSmart = false)}>Cancel</button>
+                  <button class="btn primary sm danger" onclick={removeSmartData} disabled={busy}>Remove</button>
+                </div>
+              {:else}
+                <button class="btn outline sm danger" onclick={() => (confirmRemoveSmart = true)} disabled={busy}>Remove…</button>
+              {/if}
+            </div>
+          </div>
+        {/if}
+      {/if}
     {:else if section === "duplicates"}
       <div class="title-row">
         <h1>Duplicates</h1>
@@ -1180,6 +1458,9 @@
           <button class="btn outline sm" onclick={() => openLink("source")}>Source code</button>
           <button class="btn outline sm wide" onclick={() => act(() => invoke("replay_tour"))} disabled={busy || status.stage !== "ready"}>
             Take the Tour
+          </button>
+          <button class="btn outline sm wide" onclick={() => act(() => invoke("replay_wizard"))} disabled={busy || status.stage !== "ready"}>
+            Run Setup Again
           </button>
           <button class="btn outline sm wide" onclick={reportProblem} disabled={busy}>
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -1393,6 +1674,13 @@
 
   .row.tight {
     margin-top: 8px;
+  }
+
+  /* A second setting in the same card. */
+  .row.sep {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
   }
 
   h3 {
@@ -1610,6 +1898,44 @@
 
   .switch[aria-checked="true"] span {
     transform: translateX(18px);
+  }
+
+  .card.dim {
+    opacity: 0.55;
+  }
+
+  .trust {
+    margin: 12px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .trust li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 0;
+    font-size: 13px;
+  }
+
+  .trust li + li {
+    border-top: 1px solid var(--border);
+  }
+
+  .trust .name {
+    font-weight: 500;
+  }
+
+  .trust .detail {
+    flex: 1;
+    min-width: 0;
+    color: var(--muted-fg);
+    font-size: 12px;
+  }
+
+  .badge.earned {
+    border-color: var(--primary);
+    color: var(--primary);
   }
 
   .progress {
