@@ -1,5 +1,6 @@
 //! Adding memes from outside: files or images dropped on the pane, images pasted with
-//! Ctrl/Cmd+V, and URLs (a direct image link, or a web page, whose preview image we use).
+//! Ctrl/Cmd+V, and URLs: a direct image link, a post on a social site (every picture in it,
+//! see social.rs), or any other web page, whose preview image we use.
 //!
 //! Imported files land in the library folder like any other new meme, so the watcher,
 //! OCR and sync pick them up as usual.
@@ -66,6 +67,11 @@ fn pasted_name() -> String {
 
 /// Adds one image to the library. `name_hint` is a filename or URL path, if known.
 pub fn add_bytes(app: &AppHandle, name_hint: Option<&str>, bytes: &[u8]) -> Result<ImportResult, String> {
+    save(app, &clean_stem(name_hint.unwrap_or(""), &pasted_name()), bytes)
+}
+
+/// Adds one image to the library as `stem` (a clean name, without extension).
+fn save(app: &AppHandle, stem: &str, bytes: &[u8]) -> Result<ImportResult, String> {
     let (_, root) = sync_target(app).ok_or("No meme folder yet. Finish setting up memeity first.")?;
     if bytes.len() > MAX_BYTES {
         return Err("That file is too big (over 50 MB).".into());
@@ -85,8 +91,7 @@ pub fn add_bytes(app: &AppHandle, name_hint: Option<&str>, bytes: &[u8]) -> Resu
         return Ok(ImportResult { duplicates: vec![rel], ..Default::default() });
     }
 
-    let stem = clean_stem(name_hint.unwrap_or(""), &pasted_name());
-    let dest = free_path(&root, &stem, ext);
+    let dest = free_path(&root, stem, ext);
     // Write to a hidden temp file, then rename: the watcher/sync never see a partial file.
     let tmp_dir = root.join(TMP_DIR);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
@@ -187,22 +192,76 @@ pub async fn add_url(app: &AppHandle, url: &str) -> Result<ImportResult, String>
         return Err("Only http(s) links can be added.".into());
     }
     let client = client();
-    let (mut bytes, content_type, mut final_url) = fetch(&client, &url).await?;
+    if let Some(post) = crate::social::resolve(&client, &url).await? {
+        return add_post(app, &client, post).await;
+    }
+    let (mut bytes, content_type, mut final_url) = fetch(&client, &url).await.map_err(|e| {
+        // Sites that turn apps away: say what works instead of just the status code.
+        let message = no_image_message(&url);
+        if message.starts_with("That page") { e } else { message }
+    })?;
 
     if extension_for(&bytes).is_none() && content_type.contains("html") {
         let html = String::from_utf8_lossy(&bytes);
-        let image = page_image(&html).ok_or("That page doesn't have an image memeity can find.")?;
-        let image_url = final_url.join(&image).map_err(|_| "That page's image link is broken.".to_string())?;
+        let image = page_image(&html).ok_or_else(|| no_image_message(&final_url))?;
+        let mut image_url = final_url.join(&image).map_err(|_| "That page's image link is broken.".to_string())?;
+        if image_url.host_str() == Some("i.imgur.com") {
+            image_url.set_query(None); // `?fb` is a smaller copy made for link previews
+        }
         (bytes, _, final_url) = fetch(&client, &image_url).await?;
     }
+    add_bytes(app, Some(&name_hint(&final_url)), &bytes)
+}
 
-    let hint = final_url
-        .path_segments()
+/// A filename for an image from `url`: the last part of its path.
+fn name_hint(url: &reqwest::Url) -> String {
+    url.path_segments()
         .and_then(|mut s| s.next_back().map(str::to_owned))
         .filter(|s| !s.is_empty())
         .map(|s| crate::thumbs::percent_decode_str(&s))
-        .unwrap_or_else(|| format!("image from {}", final_url.host_str().unwrap_or("the web")));
-    add_bytes(app, Some(&hint), &bytes)
+        .unwrap_or_else(|| format!("image from {}", url.host_str().unwrap_or("the web")))
+}
+
+/// Why a page had no image to add: sites that only show posts to their app or signed-in
+/// visitors get a hint about what works instead.
+fn no_image_message(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    if host.ends_with("reddit.com") {
+        "Reddit wouldn't show memeity that post. Copy or drag the picture itself instead.".into()
+    } else if host.ends_with("instagram.com") || host.ends_with("facebook.com") || host.ends_with("tiktok.com") {
+        "That site only shows posts to signed-in visitors. Copy or drag the picture itself instead.".into()
+    } else {
+        "That page doesn't have an image memeity can find.".into()
+    }
+}
+
+/// Adds every picture in a social post, named after the post.
+async fn add_post(app: &AppHandle, client: &reqwest::Client, post: crate::social::Post) -> Result<ImportResult, String> {
+    let mut result = ImportResult::default();
+    let mut first_error = None;
+    for image in &post.images {
+        let added = fetch(client, image).await.and_then(|(bytes, _, final_url)| {
+            if final_url.host_str() == Some("i.imgur.com") && final_url.path() == "/removed.png" {
+                return Err("That Imgur image has been removed.".to_string());
+            }
+            let stem = post.name.clone().unwrap_or_else(|| clean_stem(&name_hint(&final_url), &pasted_name()));
+            save(app, &stem, &bytes)
+        });
+        match added {
+            Ok(r) => {
+                result.added.extend(r.added);
+                result.duplicates.extend(r.duplicates);
+            }
+            Err(e) => {
+                log::warn!("couldn't add {image}: {e}");
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if result.added.is_empty() && result.duplicates.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "That post doesn't have any pictures.".into()));
+    }
+    Ok(result)
 }
 
 // ---------- commands ----------

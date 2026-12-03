@@ -31,12 +31,12 @@ memeity aims to fix this issue by hosting all of your memes on Google Drive - sy
 - **Tags**: color-coded tags that sync everywhere. Select a bunch of memes and tag them at once, then search with `#tag`.
 - **Tag suggestions**: with smart search on, memeity suggests tags based on the memes you've already tagged. It can even tag new memes for you - but only with tags that have proven they guess right on your own memes, and you can take them all back any time.
 - **Easy setup with Google Drive**: just log into memeity with Google Drive for a near-instant setup. For your privacy, memeity only sees the files it creates itself and uses only a single folder.
-- **Quickly add memes**: drag and drop, or paste your memes into the pane to instantly process new images!
+- **Quickly add memes**: drag and drop, or paste your memes into the pane to instantly process new images! Paste a link to a post on X, Reddit, Bluesky or Imgur and memeity saves every picture in it at full size, named after the post.
 - **GIF search**: not in your library yet? Type `!gif` before your search (or press `Ctrl+G`, or `Enter` when nothing matches) to search Tenor, then paste, copy or save the GIF straight from the pane.
 - **Quick & powerful built-in editor**: edit and markup your memes & templates in an instant, right inside the memeity pane.
 - **Automatic updates**: memeity handles all of its own updates, so you'll never have to worry about keeping up to date again.
 - **Cross-platform**: memeity runs on Windows, macOS and Linux (x86-64 and ARM64), with a web-based client planned.
-- **No telemetry**: memeity never phones home - I don't need your data, silly! (The exceptions: GIF search, when you search Tenor, sends your search text to Tenor (Google) - and only then; and the one-time model downloads for text recognition and smart search.)
+- **No telemetry**: memeity never phones home - I don't need your data, silly! (The exceptions: GIF search, when you search Tenor, sends your search text to Tenor (Google) - and only then; adding a meme from a link fetches it from that site; and the one-time model downloads for text recognition and smart search.)
 
 ## Installation
 Grab the [latest release](https://github.com/purestellenium/memeity/releases/latest) for your platform:

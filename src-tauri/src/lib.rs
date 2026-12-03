@@ -22,6 +22,7 @@ mod semantic;
 mod settings;
 mod smart;
 mod sidecar;
+mod social;
 mod sync;
 mod tags;
 mod textindex;
