@@ -2926,7 +2926,7 @@
             <span class="picker-name">{row.tag.name}</span>
             <span class="keys">{row.tag.count}</span>
           {:else if row.kind === "suggest"}
-            <span class="check suggest" aria-hidden="true">
+            <span class="check sparkle" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z" /></svg>
             </span>
             <span class="tag-dot" data-color={row.tag.color}></span>
@@ -4258,7 +4258,7 @@
   }
 
   /* A suggestion: a sparkle where the checkbox would be, and a × to turn it down. */
-  .check.suggest {
+  .check.sparkle {
     border-style: dashed;
     border-color: var(--primary);
     color: var(--primary);
