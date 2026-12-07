@@ -55,7 +55,7 @@ Wayland doesn't let apps set global shortcuts or type into other apps, so on Way
 It works as usual on X11.
 
 ## Acknowledgements
-Thanks to Karim for helping us port to Linux!<br>
+Thanks to Karim ([@some-du6e](https://github.com/some-du6e)) for helping us port to Linux!<br>
 Thank you to [Frogvictory](https://frogvictory.pt/) for supporting us with macOS signing and notarization!
 
 ## AI Declaration
