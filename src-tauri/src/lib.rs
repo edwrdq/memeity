@@ -9,6 +9,7 @@ mod embed;
 mod gifs;
 mod fuzzytext;
 mod google;
+mod proton;
 #[cfg(target_os = "linux")]
 mod gtkdrag;
 mod import;
@@ -68,6 +69,8 @@ const EDITOR_HEIGHT: f64 = 720.0;
 pub struct AppState {
     pub library: RwLock<Library>,
     pub google: Google,
+    /// Proton Drive through rclone (beta), when chosen in Settings (`Config::backend`).
+    pub proton: proton::ProtonDrive,
     pub sync_tx: tokio::sync::mpsc::UnboundedSender<sync::SyncKind>,
     /// Serializes sync passes and deletes.
     pub sync_lock: tokio::sync::Mutex<()>,
@@ -127,6 +130,17 @@ pub struct AppState {
 
 // ---------- config & paths ----------
 
+impl AppState {
+    /// The Drive this device syncs with: Google Drive, or Proton Drive if chosen.
+    pub(crate) fn drive(&self) -> sync::ActiveDrive<'_> {
+        if self.config.lock().unwrap().proton() {
+            sync::ActiveDrive::Proton(&self.proton)
+        } else {
+            sync::ActiveDrive::Google(&self.google)
+        }
+    }
+}
+
 fn config(app: &AppHandle) -> Config {
     app.state::<AppState>().config.lock().unwrap().clone()
 }
@@ -161,6 +175,8 @@ pub fn sync_target(app: &AppHandle) -> Option<(DriveFolder, PathBuf)> {
 struct Status {
     /// "setup" (no OAuth client) | "signin" | "folder" (pick a Drive folder) | "ready"
     stage: &'static str,
+    /// "google" | "proton": where memes sync (Settings > Account & Sync).
+    backend: &'static str,
     account: Option<String>,
     drive_folder: Option<DriveFolder>,
     local_folder: Option<String>,
@@ -198,7 +214,13 @@ struct Status {
 /// True once memeity is fully set up (client loaded, signed in, Drive folder picked).
 fn is_ready(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
-    state.google.has_creds() && state.google.signed_in() && config(app).drive_folder.is_some()
+    let cfg = config(app);
+    let signed_in = if cfg.proton() {
+        state.proton.signed_in()
+    } else {
+        state.google.has_creds() && state.google.signed_in()
+    };
+    signed_in && cfg.drive_folder.is_some()
 }
 
 /// Setup (client JSON, sign-in, folder picking) happens in a normal window you can
@@ -307,7 +329,10 @@ fn status(app: &AppHandle) -> Status {
     apply_window_mode(app);
     let state = app.state::<AppState>();
     let cfg = config(app);
-    let stage = if !state.google.has_creds() {
+    let proton = cfg.proton();
+    let stage = if proton {
+        if !state.proton.signed_in() { "signin" } else if cfg.drive_folder.is_none() { "folder" } else { "ready" }
+    } else if !state.google.has_creds() {
         "setup"
     } else if !state.google.signed_in() {
         "signin"
@@ -318,6 +343,7 @@ fn status(app: &AppHandle) -> Status {
     };
     Status {
         stage,
+        backend: if proton { "proton" } else { "google" },
         account: cfg.account.clone(),
         local_folder: sync_target(app).map(|(_, d)| d.to_string_lossy().into_owned()),
         drive_folder: cfg.drive_folder,
@@ -650,7 +676,12 @@ fn open_local_folder(app: &AppHandle) {
 
 /// Finds (or creates) the "memeity" folder on Drive and starts syncing it.
 async fn setup_library_folder(app: &AppHandle) -> Result<(), String> {
-    let folder = app.state::<AppState>().google.find_or_create_library().await?;
+    let state = app.state::<AppState>();
+    let folder = if config(app).proton() {
+        state.proton.find_or_create_library().await?
+    } else {
+        state.google.find_or_create_library().await?
+    };
     update_config(app, |c| {
         c.drive_folder = Some(DriveFolder { id: folder.id, name: folder.name });
         // A first run ends with the feature tour in the pane.
@@ -675,7 +706,8 @@ fn migrate_tour(app: &AppHandle) {
 /// memeity's files only): sign in again and start with a fresh folder lookup. Sync's
 /// own state resets too (see SyncState), so nothing is mistaken for a remote delete.
 fn migrate_auth_scope(app: &AppHandle) {
-    if config(app).auth_scope.as_deref() == Some(google::SCOPE) {
+    let cfg = config(app);
+    if cfg.proton() || cfg.auth_scope.as_deref() == Some(google::SCOPE) {
         return;
     }
     let state = app.state::<AppState>();
@@ -689,7 +721,12 @@ fn migrate_auth_scope(app: &AppHandle) {
 }
 
 fn sign_out(app: &AppHandle) {
-    app.state::<AppState>().google.sign_out();
+    let state = app.state::<AppState>();
+    if config(app).proton() {
+        state.proton.sign_out();
+    } else {
+        state.google.sign_out();
+    }
     update_config(app, |c| c.account = None);
     sync::trigger(app); // updates the status to "off"
     let _ = app.emit("library-changed", ());
@@ -1321,6 +1358,63 @@ async fn sign_in(app: AppHandle) -> Result<Status, String> {
     Ok(status(&app))
 }
 
+/// Signs in to Proton Drive: creates memeity's rclone remote with these credentials
+/// (handed straight to rclone; memeity never logs or stores the password).
+#[tauri::command]
+async fn proton_sign_in(
+    app: AppHandle,
+    email: String,
+    password: String,
+    two_factor: Option<String>,
+) -> Result<Status, String> {
+    let state = app.state::<AppState>();
+    if !config(&app).proton() {
+        return Err("Choose Proton Drive first.".into());
+    }
+    state.proton.sign_in(&email, &password, two_factor.as_deref()).await?;
+    let account = state.proton.account_email().or(Some(email));
+    update_config(&app, |c| c.account = account);
+    setup_library_folder(&app).await?;
+    Ok(status(&app))
+}
+
+/// Chooses where memes sync: "google" or "proton" (beta). Switching starts the new
+/// Drive's folder from scratch; this device's memes stay and upload to it.
+#[tauri::command]
+fn set_backend(app: AppHandle, backend: String) -> Result<Status, String> {
+    let proton = match backend.as_str() {
+        "google" => false,
+        "proton" => true,
+        _ => return Err("Unknown storage.".into()),
+    };
+    if config(&app).proton() != proton {
+        update_config(&app, |c| {
+            c.backend = proton.then(|| "proton".to_string());
+            c.drive_folder = None;
+            c.account = None;
+        });
+        let state = app.state::<AppState>();
+        let signed_in = if proton { state.proton.signed_in() } else { state.google.signed_in() };
+        if signed_in {
+            if proton {
+                update_config(&app, |c| c.account = state.proton.account_email());
+            }
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = setup_library_folder(&app).await {
+                    log::warn!("couldn't set up the library folder: {e}");
+                }
+                let _ = app.emit("library-changed", ());
+            });
+        } else {
+            sync::trigger(&app); // status "off" until signed in
+        }
+        load_library(&app);
+        let _ = app.emit("library-changed", ());
+    }
+    Ok(status(&app))
+}
+
 #[tauri::command]
 fn sign_out_cmd(app: AppHandle) -> Status {
     sign_out(&app);
@@ -1516,7 +1610,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let update_item = MenuItem::with_id(app, "update", "Check for Updates\u{2026}", true, None::<&str>)?;
     let sync_now = MenuItem::with_id(app, "sync", "Sync now", true, None::<&str>)?;
     let local = MenuItem::with_id(app, "local", "Open local meme folder", true, None::<&str>)?;
-    let signout = MenuItem::with_id(app, "signout", "Sign out of Google", true, None::<&str>)?;
+    let signout = MenuItem::with_id(app, "signout", "Sign out", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit memeity", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -1666,6 +1760,8 @@ pub fn run() {
             undo_delete,
             load_client_file,
             sign_in,
+            proton_sign_in,
+            set_backend,
             sign_out_cmd,
             setup_drive_folder,
             finish_tour,
@@ -1740,6 +1836,13 @@ pub fn run() {
             app.manage(AppState {
                 library: RwLock::new(Library::default()),
                 google: Google::new(creds),
+                proton: {
+                    let p = proton::ProtonDrive::new();
+                    if let Ok(dir) = app.path().app_data_dir() {
+                        p.set_config_dir(&dir);
+                    }
+                    p
+                },
                 sync_tx,
                 sync_lock: tokio::sync::Mutex::new(()),
                 sync_status: Mutex::new(SyncStatus { state: "off", ..Default::default() }),

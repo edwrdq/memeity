@@ -44,6 +44,11 @@ jobs:
 
       - run: npm ci
 
+      # rclone, the Proton Drive sidecar (tauri.conf.json externalBin). Tauri's build
+      # script refuses to build without it.
+      - name: Fetch rclone
+        run: node scripts/fetch-rclone.mjs
+
       - name: Type-check frontend
         run: npm run check
 

@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import logo from "./assets/logo.png";
 
-  let { onLoad, busy }: { onLoad: () => void; busy: boolean } = $props();
+  let { onLoad, busy, onProton }: { onLoad: () => void; busy: boolean; onProton?: () => void } = $props();
 
   type Step = {
     title: string;
@@ -171,6 +171,7 @@
         </button>
       {/if}
       <span class="spacer"></span>
+      {#if onProton}<button class="btn ghost" onclick={onProton} disabled={busy}>Use Proton Drive instead (beta)</button>{/if}
       <button class="btn ghost" onclick={() => go(index - 1)} disabled={index === 0}>Back <kbd>←</kbd></button>
       {#if !last}<button class="btn outline" onclick={() => go(index + 1)}>Next <kbd>→</kbd></button>{/if}
     </div>

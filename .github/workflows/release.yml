@@ -145,6 +145,17 @@ jobs:
 
       - run: npm ci
 
+      # rclone, the Proton Drive sidecar (tauri.conf.json externalBin). Macs build both
+      # architectures on one runner, so fetch both there.
+      - name: Fetch rclone
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            node scripts/fetch-rclone.mjs aarch64-apple-darwin x86_64-apple-darwin
+          else
+            node scripts/fetch-rclone.mjs
+          fi
+
       # Tauri's notarization reads the App Store Connect API key from a file.
       - name: Write the notarization API key
         if: runner.os == 'macOS'

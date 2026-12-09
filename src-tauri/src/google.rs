@@ -67,7 +67,10 @@ pub struct DriveItem {
     pub name: String,
     #[serde(default)]
     pub mime_type: String,
-    pub md5_checksum: Option<String>,
+    /// The file's content hash: Google's `md5Checksum`, or another hash for other
+    /// Drives (see `sync::HashKind`).
+    #[serde(rename = "md5Checksum")]
+    pub checksum: Option<String>,
     pub modified_time: Option<String>,
 }
 
@@ -389,7 +392,7 @@ impl Google {
             id,
             name: LIBRARY_FOLDER.into(),
             mime_type: FOLDER_MIME.into(),
-            md5_checksum: None,
+            checksum: None,
             modified_time: None,
         })
     }

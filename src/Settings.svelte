@@ -4,6 +4,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount, tick } from "svelte";
   import logo from "./assets/logo.png";
+  import ProtonSignIn from "./ProtonSignIn.svelte";
   import {
     accentOf,
     accentsOf,
@@ -51,6 +52,8 @@
   type AutoTagReport = { name: string; hits: number; guesses: number; earned: boolean };
   type Status = {
     stage: "setup" | "signin" | "folder" | "ready";
+    /** Where memes sync: Google Drive, or Proton Drive through rclone (beta). */
+    backend: "google" | "proton";
     account: string | null;
     drive_folder: { id: string; name: string } | null;
     local_folder: string | null;
@@ -112,7 +115,8 @@
     { section: "appearance", title: "Accent color", words: "colour highlight tint", find: "Accent" },
     { section: "tags", title: "Create a tag", words: "new add label", sel: "form.row" },
     { section: "tags", title: "Rename, recolor or delete tags", words: "edit color colour remove labels" },
-    { section: "account", title: "Google account", words: "sign in out login logout email drive" },
+    { section: "account", title: "Storage", words: "google proton drive backend cloud rclone storage provider" },
+    { section: "account", title: "Google account", words: "sign in out login logout email drive proton" },
     { section: "account", title: "Sync", words: "google drive upload download status cloud", find: "Sync" },
     { section: "account", title: "Memes folder", words: "location path directory drive local", find: "Memes folder" },
     { section: "text", title: "Text in images", words: "ocr read recognition language words", find: "Text in images" },
@@ -460,6 +464,12 @@
   const signOut = () =>
     act(async () => {
       status = await invoke<Status>("sign_out_cmd");
+    });
+
+  const setBackend = (backend: "google" | "proton") =>
+    act(async () => {
+      if (status?.backend === backend) return;
+      status = await invoke<Status>("set_backend", { backend });
     });
 
   const reread = () =>
@@ -914,14 +924,47 @@
       <h1>Account &amp; Sync</h1>
 
       <div class="card">
+        <div class="row">
+          <div>
+            <h3>Storage</h3>
+            <p>Where your memes sync. Switching starts a fresh memeity folder there; the memes on this device upload to it.</p>
+          </div>
+          <div class="segmented" role="radiogroup" aria-label="Storage">
+            <button
+              role="radio"
+              aria-checked={status.backend === "google"}
+              class:on={status.backend === "google"}
+              onclick={() => setBackend("google")}
+              disabled={busy}
+            >Google Drive</button>
+            <button
+              role="radio"
+              aria-checked={status.backend === "proton"}
+              class:on={status.backend === "proton"}
+              onclick={() => setBackend("proton")}
+              disabled={busy}
+            >Proton Drive (beta)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
         {#if status.account}
           <div class="row">
             <div>
               <h3>{status.account}</h3>
-              <p>Signed in to Google Drive</p>
+              <p>Signed in to {status.backend === "proton" ? "Proton Drive" : "Google Drive"}</p>
             </div>
             <button class="btn outline sm danger" onclick={signOut} disabled={busy}>Sign out</button>
           </div>
+        {:else if status.backend === "proton"}
+          <div class="row">
+            <div>
+              <h3>Not signed in</h3>
+              <p>Sign in to sync your memes through Proton Drive.</p>
+            </div>
+          </div>
+          <ProtonSignIn compact onSignedIn={(s) => (status = s as Status)} />
         {:else}
           <div class="row">
             <div>
@@ -958,8 +1001,13 @@
             </div>
           </div>
           <p class="note">
-            {status.count} meme{status.count === 1 ? "" : "s"}. Add memes by dropping them into this folder on any device. Files added
-            through Drive's website don't sync, because memeity can only see files it created.
+            {status.count} meme{status.count === 1 ? "" : "s"}. Add memes by dropping them into this folder on any device.
+            {#if status.backend === "proton"}
+              Proton Drive syncs through rclone (beta) and is checked about every 30 seconds. Deleted memes go to a
+              <b>.memeity-trash</b> folder in your Proton Drive.
+            {:else}
+              Files added through Drive's website don't sync, because memeity can only see files it created.
+            {/if}
           </p>
         </div>
       {/if}

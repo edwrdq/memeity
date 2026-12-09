@@ -25,8 +25,12 @@ pub struct Theme {
 pub struct Config {
     /// Signed-in Google account, for display only. The token lives in the OS keychain.
     pub account: Option<String>,
-    /// The Google Drive folder memeity mirrors.
+    /// The Drive folder memeity mirrors (on Google Drive or Proton Drive, see `backend`).
     pub drive_folder: Option<DriveFolder>,
+    /// Where memes sync: "google" (None, the default) or "proton" (Proton Drive through
+    /// rclone, beta). Per device.
+    #[serde(default)]
+    pub backend: Option<String>,
     /// The Drive access level this device's sign-in was granted. If memeity's scope
     /// changes, the sign-in is dropped and redone (see `migrate_auth_scope`).
     #[serde(default)]
@@ -118,6 +122,11 @@ pub struct StarPrompt {
 }
 
 impl Config {
+    /// True if this device syncs through Proton Drive rather than Google Drive.
+    pub fn proton(&self) -> bool {
+        self.backend.as_deref() == Some("proton")
+    }
+
     fn file(dir: &Path) -> PathBuf {
         dir.join("config.json")
     }

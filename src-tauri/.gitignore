@@ -8,3 +8,6 @@
 
 # memeity's Google OAuth client (baked in at build time; see oauth/HOW-TO.md)
 /oauth/*.json
+
+# rclone, the Proton Drive sidecar (downloaded by scripts/fetch-rclone.mjs)
+/binaries/

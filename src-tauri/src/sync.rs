@@ -1,4 +1,5 @@
-//! Two-way sync between one Google Drive folder and a local mirror folder.
+//! Two-way sync between one cloud folder (Google Drive, or Proton Drive through rclone;
+//! see `proton.rs`) and a local mirror folder. "Drive" below means whichever is in use.
 //!
 //! Rules:
 //! - Drive is the source of truth. New or changed files on Drive download; files
@@ -17,10 +18,12 @@
 //! the synced folder.
 
 use crate::google::{DriveItem, Google, FOLDER_MIME};
+use crate::proton::ProtonDrive;
 use crate::library::{is_meme_name, Library};
 use crate::sidecar::{self, META_DIR};
 use crate::{refresh_library, sync_target, AppState};
 use md5::{Digest, Md5};
+use sha1::Sha1;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -45,7 +48,31 @@ const MTIME_SLACK: Duration = Duration::from_secs(5);
 
 // ---------- Drive, as sync sees it ----------
 
-/// The Drive calls sync makes. `Google` implements it for real; tests use a fake.
+/// Which content hash a Drive reports for its files. Sync compares local files against
+/// it, so it must hash local files the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HashKind {
+    /// Google Drive's `md5Checksum`.
+    Md5,
+    /// rclone's protondrive backend only knows SHA-1.
+    Sha1,
+}
+
+impl HashKind {
+    pub(crate) fn of_bytes(self, bytes: &[u8]) -> String {
+        match self {
+            HashKind::Md5 => format!("{:x}", Md5::digest(bytes)),
+            HashKind::Sha1 => format!("{:x}", Sha1::digest(bytes)),
+        }
+    }
+
+    pub(crate) fn of_file(self, path: &Path) -> std::io::Result<String> {
+        Ok(self.of_bytes(&std::fs::read(path)?))
+    }
+}
+
+/// The Drive calls sync makes. `Google` and `ProtonDrive` implement it for real; tests
+/// use a fake.
 pub(crate) trait Drive {
     async fn list_children(&self, parent: &str) -> Result<Vec<DriveItem>, String>;
     async fn download(&self, id: &str) -> Result<Vec<u8>, String>;
@@ -56,6 +83,30 @@ pub(crate) trait Drive {
     async fn rename(&self, id: &str, new_name: &str, reparent: Option<(&str, &str)>) -> Result<DriveItem, String>;
     async fn update_content(&self, id: &str, mime: &str, bytes: Vec<u8>) -> Result<DriveItem, String>;
     async fn start_page_token(&self) -> Result<String, String>;
+
+    /// The hash `DriveItem::checksum` holds.
+    fn hash_kind(&self) -> HashKind {
+        HashKind::Md5
+    }
+    /// Stored with the sync state; if it changes (other backend, other access level),
+    /// the state starts over so nothing is mistaken for a remote delete.
+    fn scope(&self) -> &'static str {
+        crate::google::SCOPE
+    }
+    fn signed_in(&self) -> bool {
+        true
+    }
+    /// Ok(Some(new token)) if nothing changed since `token`; Ok(None) means "maybe
+    /// something did: do a full sync".
+    async fn changes_since(&self, _token: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    async fn trash(&self, _id: &str) -> Result<(), String> {
+        Err("This Drive can't trash files.".into())
+    }
+    async fn untrash(&self, _id: &str) -> Result<(), String> {
+        Err("This Drive can't restore files.".into())
+    }
 }
 
 impl Drive for Google {
@@ -85,6 +136,81 @@ impl Drive for Google {
     }
     async fn start_page_token(&self) -> Result<String, String> {
         Google::start_page_token(self).await
+    }
+    fn signed_in(&self) -> bool {
+        Google::signed_in(self)
+    }
+    async fn changes_since(&self, token: &str) -> Result<Option<String>, String> {
+        Google::changes_since(self, token).await
+    }
+    async fn trash(&self, id: &str) -> Result<(), String> {
+        Google::trash(self, id).await
+    }
+    async fn untrash(&self, id: &str) -> Result<(), String> {
+        Google::untrash(self, id).await
+    }
+}
+
+/// The Drive this device syncs with, as chosen in Settings (see `AppState::drive`).
+pub(crate) enum ActiveDrive<'a> {
+    Google(&'a Google),
+    Proton(&'a ProtonDrive),
+}
+
+macro_rules! each {
+    ($self:ident, $d:ident => $e:expr) => {
+        match $self {
+            ActiveDrive::Google($d) => $e,
+            ActiveDrive::Proton($d) => $e,
+        }
+    };
+}
+
+impl Drive for ActiveDrive<'_> {
+    async fn list_children(&self, parent: &str) -> Result<Vec<DriveItem>, String> {
+        each!(self, d => d.list_children(parent).await)
+    }
+    async fn download(&self, id: &str) -> Result<Vec<u8>, String> {
+        each!(self, d => Drive::download(*d, id).await)
+    }
+    async fn upload(&self, parent: &str, name: &str, mime: &str, bytes: Vec<u8>, id: &str) -> Result<DriveItem, String> {
+        each!(self, d => Drive::upload(*d, parent, name, mime, bytes, id).await)
+    }
+    async fn generate_ids(&self, count: u32) -> Result<Vec<String>, String> {
+        each!(self, d => Drive::generate_ids(*d, count).await)
+    }
+    async fn find(&self, id: &str) -> Result<Option<DriveItem>, String> {
+        each!(self, d => Drive::find(*d, id).await)
+    }
+    async fn create_folder(&self, parent: &str, name: &str) -> Result<String, String> {
+        each!(self, d => Drive::create_folder(*d, parent, name).await)
+    }
+    async fn rename(&self, id: &str, new_name: &str, reparent: Option<(&str, &str)>) -> Result<DriveItem, String> {
+        each!(self, d => Drive::rename(*d, id, new_name, reparent).await)
+    }
+    async fn update_content(&self, id: &str, mime: &str, bytes: Vec<u8>) -> Result<DriveItem, String> {
+        each!(self, d => Drive::update_content(*d, id, mime, bytes).await)
+    }
+    async fn start_page_token(&self) -> Result<String, String> {
+        each!(self, d => Drive::start_page_token(*d).await)
+    }
+    fn hash_kind(&self) -> HashKind {
+        each!(self, d => Drive::hash_kind(*d))
+    }
+    fn scope(&self) -> &'static str {
+        each!(self, d => Drive::scope(*d))
+    }
+    fn signed_in(&self) -> bool {
+        each!(self, d => Drive::signed_in(*d))
+    }
+    async fn changes_since(&self, token: &str) -> Result<Option<String>, String> {
+        each!(self, d => Drive::changes_since(*d, token).await)
+    }
+    async fn trash(&self, id: &str) -> Result<(), String> {
+        each!(self, d => Drive::trash(*d, id).await)
+    }
+    async fn untrash(&self, id: &str) -> Result<(), String> {
+        each!(self, d => Drive::untrash(*d, id).await)
     }
 }
 
@@ -156,6 +282,8 @@ struct SyncState {
     pending: BTreeMap<String, PendingUpload>,
 }
 
+/// `md5` fields hold whichever hash the Drive reports (`Drive::hash_kind`): MD5 for
+/// Google, SHA-1 for Proton. The name stays for existing sync-state files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PendingUpload {
     id: String,
@@ -176,14 +304,14 @@ impl SyncState {
         data_dir.join("sync-state.json")
     }
 
-    fn load(data_dir: &Path, folder_id: &str) -> Self {
+    fn load(data_dir: &Path, folder_id: &str, scope: &str) -> Self {
         std::fs::read(Self::file(data_dir))
             .ok()
             .and_then(|b| serde_json::from_slice::<SyncState>(&b).ok())
-            .filter(|s| s.folder_id == folder_id && s.scope == crate::google::SCOPE)
+            .filter(|s| s.folder_id == folder_id && s.scope == scope)
             .unwrap_or_else(|| SyncState {
                 folder_id: folder_id.to_string(),
-                scope: crate::google::SCOPE.to_string(),
+                scope: scope.to_string(),
                 files: BTreeMap::new(),
                 page_token: None,
                 last_scan: None,
@@ -282,7 +410,8 @@ async fn run_once(app: &AppHandle, kind: SyncKind) {
         set_status(app, |s| *s = SyncStatus { state: "off", ..Default::default() });
         return;
     };
-    if !state.google.signed_in() {
+    let drive = state.drive();
+    if !drive.signed_in() {
         set_status(app, |s| s.state = "off");
         return;
     }
@@ -303,9 +432,9 @@ async fn run_once(app: &AppHandle, kind: SyncKind) {
     // A check is one tiny request when nothing changed on Drive. Local changes always
     // come in as Full syncs (from the file watcher), so they never wait on this.
     if kind == SyncKind::Check {
-        let saved = SyncState::load(&data_dir, &folder.id);
+        let saved = SyncState::load(&data_dir, &folder.id, drive.scope());
         if let Some(token) = saved.page_token.clone()
-            && let Ok(Some(fresh)) = state.google.changes_since(&token).await
+            && let Ok(Some(fresh)) = drive.changes_since(&token).await
         {
             let mut saved = saved;
             saved.page_token = Some(fresh);
@@ -328,7 +457,7 @@ async fn run_once(app: &AppHandle, kind: SyncKind) {
         s.message = None;
     });
 
-    let report = cycle(&state.google, &folder.id, &root, &data_dir).await;
+    let report = cycle(&drive, &folder.id, &root, &data_dir).await;
     let changed = report.counts.downloaded + report.counts.uploaded + report.counts.removed > 0;
     if changed || !report.errors.is_empty() {
         let c = report.counts;
@@ -409,7 +538,7 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
         Ok(Some(_)) => {}
         Ok(None) => {
             report.errors.push(
-                "Your memeity folder on Google Drive was deleted or moved to the trash. Nothing was removed \
+                "Your memeity folder on Drive was deleted or moved to the trash. Nothing was removed \
                  from this device. Restore it from Drive's trash, or pick another folder in Settings."
                     .into(),
             );
@@ -425,7 +554,8 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
             return report;
         }
     };
-    let mut st = SyncState::load(data_dir, folder_id);
+    let kind = g.hash_kind();
+    let mut st = SyncState::load(data_dir, folder_id, g.scope());
     // Local files modified after this may have been edited here since the last sync.
     let edited_after = st
         .last_scan
@@ -454,7 +584,7 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
 
     // Contents Drive already has (under any name). A local file with one of these is
     // never worth keeping a second "(this device)" copy of.
-    let on_drive: HashSet<String> = remote.files.values().filter_map(|f| f.md5_checksum.clone()).collect();
+    let on_drive: HashSet<String> = remote.files.values().filter_map(|f| f.checksum.clone()).collect();
     let backed_up = |md5: &Option<String>| md5.as_ref().is_some_and(|m| on_drive.contains(m));
 
     // 2. Download anything new, changed, or missing locally (incl. local deletes).
@@ -467,14 +597,14 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
         let need = if !path.is_file() {
             true
         } else if let Some(s) = st.files.get(rel).cloned() {
-            if s.id == item.id && s.md5 == item.md5_checksum {
+            if s.id == item.id && s.md5 == item.checksum {
                 false // unchanged on Drive; local edits (if any) upload in step 3
             } else {
                 // Changed on Drive. Was it changed here too?
-                let local = md5_of(&path).await.ok();
-                if local.is_some() && local == item.md5_checksum {
+                let local = hash_of(kind, &path).await.ok();
+                if local.is_some() && local == item.checksum {
                     // Both sides already have the same bytes.
-                    st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.md5_checksum.clone() });
+                    st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.checksum.clone() });
                     false
                 } else if (local.is_some() && local == s.md5) || (!is_sidecar && backed_up(&local)) {
                     // Only Drive changed (or ours is on Drive anyway): take its copy. Not for
@@ -485,7 +615,7 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
                     match merge_sidecar(g, item, &path, base.as_ref(), data_dir).await {
                         Ok(true) => {
                             // Kept text the user typed here; it uploads once settled.
-                            st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.md5_checksum.clone() });
+                            st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.checksum.clone() });
                             report.retry_soon = true;
                             report.counts.downloaded += 1;
                             false
@@ -506,17 +636,17 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
                 }
             }
         } else {
-            let local = md5_of(&path).await.ok();
-            if item.md5_checksum.is_some() && local == item.md5_checksum {
+            let local = hash_of(kind, &path).await.ok();
+            if item.checksum.is_some() && local == item.checksum {
                 // Same bytes already here (e.g. first sync, or state was lost). Just adopt it.
-                st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.md5_checksum.clone() });
+                st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.checksum.clone() });
                 false
             } else if is_sidecar {
                 // Two devices wrote the same sidecar: take Drive's, no "(this device)" copy,
                 // but keep what the user did here (e.g. tagged it before Drive's arrived).
                 match merge_sidecar(g, item, &path, None, data_dir).await {
                     Ok(true) => {
-                        st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.md5_checksum.clone() });
+                        st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.checksum.clone() });
                         report.retry_soon = true;
                         report.counts.downloaded += 1;
                         false
@@ -544,7 +674,7 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
         if need {
             match download(g, item, root, &path).await {
                 Ok(()) => {
-                    st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.md5_checksum.clone() });
+                    st.files.insert(rel.clone(), Synced { id: item.id.clone(), md5: item.checksum.clone() });
                     report.counts.downloaded += 1;
                     if !is_sidecar {
                         report.downloaded.push(rel.clone());
@@ -573,13 +703,13 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
             let remote_unchanged = remote
                 .files
                 .get(&local.rel)
-                .is_some_and(|r| r.id == synced.id && r.md5_checksum == synced.md5);
+                .is_some_and(|r| r.id == synced.id && r.checksum == synced.md5);
             let maybe_edited =
                 st.dirty.contains(&local.rel) || edited_after.is_none_or(|t| local.changed >= t);
             if !remote_unchanged || !maybe_edited {
                 continue;
             }
-            let Ok(local_md5) = md5_of(&local.path).await else { continue };
+            let Ok(local_md5) = hash_of(kind, &local.path).await else { continue };
             if Some(&local_md5) == synced.md5.as_ref() {
                 continue;
             }
@@ -594,8 +724,8 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
             .await;
             match result {
                 Ok(item) => {
-                    check_uploaded(&mut st, &mut report, &local, &item).await;
-                    st.files.insert(local.rel.clone(), Synced { id: item.id, md5: item.md5_checksum });
+                    check_uploaded(kind, &mut st, &mut report, &local, &item).await;
+                    st.files.insert(local.rel.clone(), Synced { id: item.id, md5: item.checksum });
                     report.counts.uploaded += 1;
                 }
                 Err(e) => report.errors.push(format!("Update {}: {e}", local.rel)),
@@ -609,7 +739,7 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
         // A "(this device)" copy sync made earlier, whose contents Drive has anyway (e.g.
         // the conflict resolved itself): uploading it would only add a duplicate.
         if is_conflict_copy(&local.rel)
-            && let Ok(md5) = md5_of(&local.path).await
+            && let Ok(md5) = hash_of(kind, &local.path).await
             && on_drive.contains(&md5)
         {
             log::info!("sync: removing {}: identical to a file already on Drive", local.rel);
@@ -623,7 +753,7 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
         let result = async {
             let parent = ensure_folder(g, &mut folders, dir).await?;
             let bytes = tokio::fs::read(&local.path).await.map_err(|e| e.to_string())?;
-            let md5 = format!("{:x}", Md5::digest(&bytes));
+            let md5 = kind.of_bytes(&bytes);
             // Same file as an upload that may have gone through earlier: same id.
             let id = match st.pending.get(&local.rel) {
                 Some(p) if p.md5 == md5 => p.id.clone(),
@@ -651,8 +781,8 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
         match result {
             Ok(item) => {
                 st.pending.remove(&local.rel);
-                check_uploaded(&mut st, &mut report, &local, &item).await;
-                st.files.insert(local.rel.clone(), Synced { id: item.id, md5: item.md5_checksum });
+                check_uploaded(kind, &mut st, &mut report, &local, &item).await;
+                st.files.insert(local.rel.clone(), Synced { id: item.id, md5: item.checksum });
                 report.counts.uploaded += 1;
             }
             Err(e) => report.errors.push(format!("Upload {}: {e}", local.rel)),
@@ -668,7 +798,7 @@ async fn cycle<D: Drive>(g: &D, folder_id: &str, root: &Path, data_dir: &Path) -
         st.page_token = fresh_token;
     }
     st.last_scan = Some(started);
-    remember_bases(root, data_dir, &st).await;
+    remember_bases(kind, root, data_dir, &st).await;
     if let Err(e) = st.save(data_dir) {
         report.errors.push(e);
     }
@@ -699,7 +829,7 @@ async fn merge_sidecar<D: Drive>(
     };
     let Some(merged) = merge_sidecars(&local, &drive, base) else { return Ok(false) };
     // Drive's copy is what the merged one will next be compared against.
-    if let Some(md5) = &item.md5_checksum {
+    if let Some(md5) = &item.checksum {
         save_base(data_dir, md5, &bytes);
     }
     let json = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
@@ -795,7 +925,7 @@ fn save_base(data_dir: &Path, md5: &str, bytes: &[u8]) {
 
 /// After a pass: keeps a copy of every sidecar that matches what Drive has, and forgets
 /// copies nothing refers to anymore. Only files without a copy yet are read.
-async fn remember_bases(root: &Path, data_dir: &Path, st: &SyncState) {
+async fn remember_bases(kind: HashKind, root: &Path, data_dir: &Path, st: &SyncState) {
     let wanted: Vec<(String, String)> = st
         .files
         .iter()
@@ -810,7 +940,7 @@ async fn remember_bases(root: &Path, data_dir: &Path, st: &SyncState) {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(rel_path(&root, rel))
-                && format!("{:x}", Md5::digest(&bytes)) == *md5
+                && kind.of_bytes(&bytes) == *md5
             {
                 save_base(&data_dir, md5, &bytes);
             }
@@ -847,9 +977,9 @@ fn set_aside(path: &Path) -> std::io::Result<()> {
 
 /// After an upload: if the file on disk no longer matches what Drive got (it was still
 /// being written), mark it so the next pass uploads it again, whatever its timestamps.
-async fn check_uploaded(st: &mut SyncState, report: &mut Report, local: &LocalFile, item: &DriveItem) {
-    let now = md5_of(&local.path).await.ok();
-    if item.md5_checksum.is_some() && now != item.md5_checksum {
+async fn check_uploaded(kind: HashKind, st: &mut SyncState, report: &mut Report, local: &LocalFile, item: &DriveItem) {
+    let now = hash_of(kind, &local.path).await.ok();
+    if item.checksum.is_some() && now != item.checksum {
         log::info!("sync: {} changed while uploading; will upload again", local.rel);
         st.dirty.insert(local.rel.clone());
         report.retry_soon = true;
@@ -950,7 +1080,7 @@ async fn push_local_renames<D: Drive>(
     for meme in scan(root).await.memes {
         if !st.files.contains_key(&meme.rel)
             && !remote.files.contains_key(&meme.rel)
-            && let Ok(md5) = md5_of(&meme.path).await
+            && let Ok(md5) = hash_of(g.hash_kind(), &meme.path).await
         {
             untracked.entry(md5).or_insert(meme.rel);
         }
@@ -975,7 +1105,7 @@ async fn push_local_renames<D: Drive>(
         match result {
             Ok(item) => {
                 st.files.remove(&old);
-                st.files.insert(new.clone(), Synced { id: item.id.clone(), md5: item.md5_checksum.clone() });
+                st.files.insert(new.clone(), Synced { id: item.id.clone(), md5: item.checksum.clone() });
                 remote.files.remove(&old);
                 remote.files.insert(new, item);
             }
@@ -1012,15 +1142,16 @@ pub async fn rename(app: &AppHandle, from: &Path, to: &Path) -> Result<(), Strin
     }
     tokio::fs::rename(from, to).await.map_err(|e| format!("Couldn't rename: {e}"))?;
 
-    let mut st = SyncState::load(&data_dir, &folder.id);
+    let drive = state.drive();
+    let mut st = SyncState::load(&data_dir, &folder.id, drive.scope());
     let Some(synced) = st.files.get(&old_rel).cloned() else { return Ok(()) };
-    if !state.google.signed_in() {
+    if !drive.signed_in() {
         return Ok(());
     }
-    match tokio::time::timeout(Duration::from_secs(10), state.google.rename(&synced.id, &new_name, None)).await {
+    match tokio::time::timeout(Duration::from_secs(10), drive.rename(&synced.id, &new_name, None)).await {
         Ok(Ok(item)) => {
             st.files.remove(&old_rel);
-            st.files.insert(new_rel, Synced { id: item.id, md5: item.md5_checksum });
+            st.files.insert(new_rel, Synced { id: item.id, md5: item.checksum });
             st.save(&data_dir)?;
         }
         Ok(Err(e)) => log::warn!("rename on Drive failed, sync will retry: {e}"),
@@ -1056,10 +1187,11 @@ pub async fn delete(app: &AppHandle, path: &Path) -> Result<String, String> {
 
     let _guard = state.sync_lock.lock().await;
     let _across = lock_across_processes(&data_dir).await?;
-    let mut st = SyncState::load(&data_dir, &folder.id);
+    let drive = state.drive();
+    let mut st = SyncState::load(&data_dir, &folder.id, drive.scope());
     let drive_id = st.files.get(&rel).map(|s| s.id.clone());
     if let Some(id) = &drive_id {
-        state.google.trash(id).await?;
+        drive.trash(id).await?;
     }
 
     let token = format!("{:x}", Md5::digest(format!("{rel}{}", now_ms())));
@@ -1110,7 +1242,7 @@ pub async fn undo_delete(app: &AppHandle, token: &str) -> Result<PathBuf, String
     // Drive first: if the local file came back first, sync could see it as a brand-new
     // file and upload a second copy.
     if let Some(id) = &entry.drive_id {
-        state.google.untrash(id).await?;
+        state.drive().untrash(id).await?;
     }
     let dest = if entry.path.exists() {
         let name = entry.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1338,10 +1470,10 @@ fn local_files_blocking(root: &Path) -> Vec<LocalFile> {
     files
 }
 
-/// `file_md5`, off the async runtime's worker threads.
-async fn md5_of(path: &Path) -> std::io::Result<String> {
+/// `HashKind::of_file`, off the async runtime's worker threads.
+async fn hash_of(kind: HashKind, path: &Path) -> std::io::Result<String> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || file_md5(&path)).await.map_err(std::io::Error::other)?
+    tokio::task::spawn_blocking(move || kind.of_file(&path)).await.map_err(std::io::Error::other)?
 }
 
 pub(crate) fn file_md5(path: &Path) -> std::io::Result<String> {
@@ -1399,7 +1531,7 @@ mod tests {
             id: id.into(),
             name: String::new(),
             mime_type: "image/png".into(),
-            md5_checksum: Some(md5.into()),
+            checksum: Some(md5.into()),
             modified_time: None,
         }
     }
@@ -1469,6 +1601,9 @@ mod tests {
         root_gone: Mutex<bool>,
         /// Uploads are refused (storage quota exceeded).
         quota_full: Mutex<bool>,
+        /// Behaves like `ProtonDrive`: SHA-1 hashes, no reserved ids (uploads dedupe by
+        /// name + hash instead), no change feed.
+        proton: bool,
     }
 
     impl FakeDrive {
@@ -1486,13 +1621,26 @@ mod tests {
             *n += 1;
             format!("id{n:06}")
         }
+        fn proton() -> Self {
+            FakeDrive { proton: true, ..Default::default() }
+        }
+        fn kind(&self) -> HashKind {
+            if self.proton { HashKind::Sha1 } else { HashKind::Md5 }
+        }
+        fn item_of(&self, id: &str, f: &FakeFile) -> DriveItem {
+            let mut item = Self::item(id, f);
+            if item.checksum.is_some() {
+                item.checksum = Some(self.kind().of_bytes(&f.bytes));
+            }
+            item
+        }
         fn item(id: &str, f: &FakeFile) -> DriveItem {
             let is_folder = f.mime == FOLDER_MIME;
             DriveItem {
                 id: id.into(),
                 name: f.name.clone(),
                 mime_type: f.mime.clone(),
-                md5_checksum: (!is_folder).then(|| format!("{:x}", Md5::digest(&f.bytes))),
+                checksum: (!is_folder).then(|| format!("{:x}", Md5::digest(&f.bytes))),
                 modified_time: None,
             }
         }
@@ -1522,7 +1670,7 @@ mod tests {
             Ok(files
                 .iter()
                 .filter(|(id, f)| f.parent == parent && !unlisted.contains(*id))
-                .map(|(id, f)| Self::item(id, f))
+                .map(|(id, f)| self.item_of(id, f))
                 .collect())
         }
         async fn download(&self, id: &str) -> Result<Vec<u8>, String> {
@@ -1542,19 +1690,41 @@ mod tests {
             if let Some(hook) = self.on_upload.lock().unwrap().take() {
                 hook();
             }
-            if self.files.lock().unwrap().contains_key(id) {
-                return Err("409: a file already exists with the provided id".into());
-            }
             let f = FakeFile { parent: parent.into(), name: name.into(), mime: mime.into(), bytes };
+            let id = if self.proton {
+                // No reserved ids: same name + same bytes already there is our file;
+                // a different file of that name is refused, never overwritten.
+                let existing = self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, e)| e.parent == parent && e.name == name)
+                    .map(|(id, e)| (id.clone(), e.bytes == f.bytes));
+                match existing {
+                    Some((id, true)) => return Ok(self.item_of(&id, &f)),
+                    Some(_) => return Err(format!("A different {name} is already on Proton Drive.")),
+                    None => self.new_id(),
+                }
+            } else {
+                if self.files.lock().unwrap().contains_key(id) {
+                    return Err("409: a file already exists with the provided id".into());
+                }
+                id.to_string()
+            };
+            let id = id.as_str();
             self.files.lock().unwrap().insert(id.to_string(), f.clone());
             let mut lost = self.lost_replies.lock().unwrap();
             if *lost > 0 {
                 *lost -= 1;
                 return Err("connection reset".into());
             }
-            Ok(Self::item(id, &f))
+            Ok(self.item_of(id, &f))
         }
         async fn generate_ids(&self, count: u32) -> Result<Vec<String>, String> {
+            if self.proton {
+                return Ok((0..count).map(|n| format!("pending-{n}")).collect());
+            }
             Ok((0..count).map(|_| self.new_id()).collect())
         }
         async fn find(&self, id: &str) -> Result<Option<DriveItem>, String> {
@@ -1563,9 +1733,9 @@ mod tests {
             }
             if id == "root" {
                 let folder = FakeFile { parent: String::new(), name: "memeity".into(), mime: FOLDER_MIME.into(), bytes: vec![] };
-                return Ok((!*self.root_gone.lock().unwrap()).then(|| Self::item(id, &folder)));
+                return Ok((!*self.root_gone.lock().unwrap()).then(|| self.item_of(id, &folder)));
             }
-            Ok(self.files.lock().unwrap().get(id).map(|f| Self::item(id, f)))
+            Ok(self.files.lock().unwrap().get(id).map(|f| self.item_of(id, f)))
         }
         async fn create_folder(&self, parent: &str, name: &str) -> Result<String, String> {
             Ok(self.insert(FakeFile { parent: parent.into(), name: name.into(), mime: FOLDER_MIME.into(), bytes: vec![] }))
@@ -1578,16 +1748,25 @@ mod tests {
             if let Some((to, _)) = reparent {
                 f.parent = to.into();
             }
-            Ok(Self::item(id, f))
+            Ok(self.item_of(id, f))
         }
         async fn update_content(&self, id: &str, _mime: &str, bytes: Vec<u8>) -> Result<DriveItem, String> {
             let mut files = self.files.lock().unwrap();
             let f = files.get_mut(id).ok_or("no such file")?;
             f.bytes = bytes;
-            Ok(Self::item(id, f))
+            Ok(self.item_of(id, f))
         }
         async fn start_page_token(&self) -> Result<String, String> {
+            if self.proton {
+                return Err("no change feed".into());
+            }
             Ok(format!("token-{}", now_ms()))
+        }
+        fn hash_kind(&self) -> HashKind {
+            self.kind()
+        }
+        fn scope(&self) -> &'static str {
+            if self.proton { crate::proton::SCOPE } else { crate::google::SCOPE }
         }
     }
 
@@ -1874,7 +2053,7 @@ mod tests {
         let r = cycle(&g, "root", &root, &data).await;
 
         assert!(!r.errors.is_empty());
-        assert_eq!(SyncState::load(&data, "root").page_token, None, "next check must retry, not skip");
+        assert_eq!(SyncState::load(&data, "root", crate::google::SCOPE).page_token, None, "next check must retry, not skip");
         cleanup(&root);
     }
 
@@ -2179,5 +2358,98 @@ mod tests {
         let drive: sidecar::Sidecar = serde_json::from_slice(&tagged("x", &["b"])).unwrap();
         assert_eq!(merge_sidecars(&local, &drive, None).unwrap().tags, ["b", "a"]);
         assert!(merge_sidecars(&drive, &drive, None).is_none(), "nothing new: take Drive's");
+    }
+
+    // ---------- Proton Drive (through rclone) ----------
+
+    #[test]
+    fn hash_kinds() {
+        assert_eq!(HashKind::Md5.of_bytes(b"hello"), "5d41402abc4b2a76b9719d911017c592");
+        assert_eq!(HashKind::Sha1.of_bytes(b"hello"), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
+    }
+
+    #[tokio::test]
+    async fn proton_first_sync_uses_sha1_and_settles() {
+        let (root, data) = dirs("proton-first");
+        let g = FakeDrive::proton();
+        g.add("root", "remote.png", b"from drive");
+        write_settled(&root.join("local.png"), b"from here");
+
+        let r = cycle(&g, "root", &root, &data).await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(std::fs::read(root.join("remote.png")).unwrap(), b"from drive");
+        assert_eq!(g.names(), ["local.png", "remote.png"]);
+
+        let st = SyncState::load(&data, "root", crate::proton::SCOPE);
+        assert_eq!(st.files["local.png"].md5.as_deref(), Some(HashKind::Sha1.of_bytes(b"from here").as_str()));
+        assert_eq!(st.page_token, None, "no change feed: every poll lists everything");
+        // State kept for Proton isn't reused for Google (and vice versa).
+        assert!(SyncState::load(&data, "root", crate::google::SCOPE).files.is_empty());
+
+        // Nothing changed: a second pass moves nothing.
+        let r = cycle(&g, "root", &root, &data).await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!((r.counts.downloaded, r.counts.uploaded, r.counts.removed), (0, 0, 0));
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn proton_edit_on_drive_downloads() {
+        let (root, data) = dirs("proton-edit");
+        let g = FakeDrive::proton();
+        let id = g.add("root", "cat.png", b"v1");
+        cycle(&g, "root", &root, &data).await;
+        g.set_bytes(&id, b"v2");
+
+        let r = cycle(&g, "root", &root, &data).await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.counts.downloaded, 1);
+        assert_eq!(std::fs::read(root.join("cat.png")).unwrap(), b"v2");
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn proton_lost_upload_reply_makes_no_duplicate() {
+        let (root, data) = dirs("proton-lost");
+        let g = FakeDrive::proton();
+        write_settled(&root.join("new.png"), b"fresh");
+        *g.lost_replies.lock().unwrap() = 1;
+
+        let r = cycle(&g, "root", &root, &data).await;
+        assert_eq!(r.errors.len(), 1, "the dropped reply shows as an error: {:?}", r.errors);
+        assert_eq!(g.names(), ["new.png"], "but the file did arrive");
+
+        // Next pass: Drive lists new.png with the same hash, so it's adopted, not re-sent.
+        let r = cycle(&g, "root", &root, &data).await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(g.names(), ["new.png"], "still one copy");
+        assert!(SyncState::load(&data, "root", crate::proton::SCOPE).files.contains_key("new.png"));
+        cleanup(&root);
+    }
+
+    #[tokio::test]
+    async fn proton_retried_upload_dedupes_by_name_and_hash() {
+        let g = FakeDrive::proton();
+        let a = g.upload("root", "x.png", "image/png", b"same".to_vec(), "pending-1").await.unwrap();
+        let b = g.upload("root", "x.png", "image/png", b"same".to_vec(), "pending-2").await.unwrap();
+        assert_eq!(a.id, b.id);
+        assert_eq!(g.names(), ["x.png"]);
+        assert!(g.upload("root", "x.png", "image/png", b"different".to_vec(), "pending-3").await.is_err());
+        assert_eq!(g.get(&a.id).bytes, b"same", "never overwritten");
+    }
+
+    #[tokio::test]
+    async fn proton_local_edit_uploads() {
+        let (root, data) = dirs("proton-local-edit");
+        let g = FakeDrive::proton();
+        let id = g.add("root", "cat.png", b"v1");
+        cycle(&g, "root", &root, &data).await;
+        write_settled(&root.join("cat.png"), b"edited here");
+
+        let r = cycle(&g, "root", &root, &data).await;
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.counts.uploaded, 1);
+        assert_eq!(g.get(&id).bytes, b"edited here");
+        cleanup(&root);
     }
 }

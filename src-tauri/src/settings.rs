@@ -437,8 +437,13 @@ pub fn open_link(app: AppHandle, target: String) -> Result<(), String> {
         "privacy" => "https://memeity.stelle.codes/privacy/".to_string(),
         "source" => "https://github.com/purestellenium/memeity".to_string(),
         "drive" => {
-            let folder = config(&app).drive_folder.ok_or("No Drive folder yet.")?;
-            format!("https://drive.google.com/drive/folders/{}", folder.id)
+            let cfg = config(&app);
+            let folder = cfg.drive_folder.as_ref().ok_or("No Drive folder yet.")?;
+            if cfg.proton() {
+                "https://drive.proton.me/".to_string()
+            } else {
+                format!("https://drive.google.com/drive/folders/{}", folder.id)
+            }
         }
         _ => return Err("Unknown link.".into()),
     };

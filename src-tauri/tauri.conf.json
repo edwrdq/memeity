@@ -62,7 +62,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/rclone"
+    ]
   },
   "plugins": {
     "updater": {

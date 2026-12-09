@@ -28,13 +28,16 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 # Google Drive sync
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset"] }
-tokio = { version = "1", features = ["net", "time", "io-util", "sync", "macros", "rt", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset", "multipart"] }
+# "process": Proton Drive runs the bundled rclone sidecar (src/proton.rs)
+tokio = { version = "1", features = ["net", "time", "io-util", "sync", "macros", "rt", "fs", "process"] }
 # Linux: the Secret Service (GNOME Keyring, KWallet) keeps the sign-in across reboots;
 # kernel keyutils alone ("linux-native") is in-memory only, so it'd sign you out each boot.
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native-sync-persistent", "crypto-rust"] }
 sha2 = "0.10"
 md-5 = "0.10"
+# Proton Drive (via rclone) reports SHA-1, not MD5 (sync::HashKind)
+sha1 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 trash = "5"

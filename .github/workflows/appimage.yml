@@ -45,6 +45,11 @@ jobs:
 
       - run: npm ci
 
+      # rclone, the Proton Drive sidecar (tauri.conf.json externalBin). Tauri's build
+      # script refuses to build without it.
+      - name: Fetch rclone
+        run: node scripts/fetch-rclone.mjs
+
       # Only set when ticked: build.rs would bake in empty values, not fall back to asking.
       - name: Use the built-in Google client
         if: ${{ inputs.with_google_client }}

@@ -4,6 +4,7 @@
   import { onMount, tick } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import Setup from "./Setup.svelte";
+  import ProtonSignIn from "./ProtonSignIn.svelte";
   import Tour from "./Tour.svelte";
   import Wizard from "./Wizard.svelte";
   import { applyTheme, type ThemeChoice } from "./themes";
@@ -38,6 +39,8 @@
   };
   type Status = {
     stage: "setup" | "signin" | "folder" | "ready";
+    /** Where memes sync: Google Drive, or Proton Drive through rclone (beta). */
+    backend: "google" | "proton";
     account: string | null;
     drive_folder: DriveFolder | null;
     local_folder: string | null;
@@ -1050,6 +1053,17 @@
       await refresh(true);
     });
 
+  const setBackend = (backend: "google" | "proton") =>
+    act(async () => {
+      status = await invoke<Status>("set_backend", { backend });
+      await refresh(true);
+    });
+
+  const protonSignedIn = async (s: unknown) => {
+    status = s as Status;
+    await refresh(true);
+  };
+
   // ---------- star prompt ----------
 
   /**
@@ -1901,7 +1915,7 @@
         e.preventDefault();
         loadClientFile();
       }
-    } else if (stage === "signin") {
+    } else if (stage === "signin" && status?.backend !== "proton") {
       if (key === "Enter") {
         e.preventDefault();
         signIn();
@@ -2285,7 +2299,15 @@
     {#if !status}
       <div></div>
     {:else if stage === "setup"}
-      <Setup onLoad={loadClientFile} {busy} />
+      <Setup onLoad={loadClientFile} {busy} onProton={() => setBackend("proton")} />
+    {:else if stage === "signin" && status.backend === "proton"}
+      <div class="empty">
+        <img class="logo" src={logo} alt="memeity" width="64" height="64" />
+        <h2>Sign in to Proton Drive <span class="beta">beta</span></h2>
+        <p>memeity keeps your memes in a <b>memeity</b> folder in your Proton Drive and syncs it to every device you sign in on.</p>
+        <ProtonSignIn onSignedIn={protonSignedIn} />
+        <button class="btn ghost sm" onclick={() => setBackend("google")} disabled={busy}>Use Google Drive instead</button>
+      </div>
     {:else if stage === "signin"}
       <div class="empty">
         <img class="logo" src={logo} alt="memeity" width="64" height="64" />
@@ -2302,13 +2324,14 @@
           {busy ? "Waiting for your browser…" : "Sign in with Google"}
           {#if !busy}<kbd>↵</kbd>{/if}
         </button>
+        <button class="btn ghost sm" onclick={() => setBackend("proton")} disabled={busy}>Use Proton Drive instead (beta)</button>
       </div>
     {:else if stage === "folder"}
       <div class="empty">
         <div class="empty-icon">{@render folderIcon()}</div>
         {#if busy || !folderTried}
           <h2>Setting up your memeity folder…</h2>
-          <p>Finding (or creating) the <b>memeity</b> folder in your Google Drive.</p>
+          <p>Finding (or creating) the <b>memeity</b> folder in your {status.backend === "proton" ? "Proton Drive" : "Google Drive"}.</p>
         {:else}
           <h2>Couldn't reach your memeity folder</h2>
           <p>Check your connection and try again.</p>
@@ -3672,6 +3695,17 @@
   .empty p {
     margin: 0 0 16px;
     font-size: 13px;
+  }
+
+  .beta {
+    margin-left: 6px;
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted-fg);
+    vertical-align: middle;
   }
 
   .callout {
